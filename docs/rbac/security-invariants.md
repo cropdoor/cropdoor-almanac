@@ -107,8 +107,8 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["Suspend or revoke a platform admin"] --> L["Load the target admin"]
-    L --> Q{"target holds SUPER_ADMIN<br/>and is currently active?"}
+    A["Suspend or revoke a platform admin"] --> L["Load the target platform membership"]
+    L --> Q{"target is on the system SUPER_ADMIN role<br/>and is currently active?"}
     Q -->|no| P["Proceed with the mutation"]
     Q -->|yes| C{"another active<br/>SUPER_ADMIN exists?"}
     C -->|yes| P
@@ -116,6 +116,8 @@ flowchart TD
 ```
 
 The ordering differs by operation. In **revoke**, the invariant is checked first — *before* the "only a super admin may act on a super admin" authorization check — so system integrity outranks the actor's identity: even an actor with unexpectedly elevated privileges is blocked from dropping the last super admin, surfacing `409 LAST_SUPER_ADMIN`. In **suspend**, the privilege check runs first, so a non-super-admin who tries to suspend the last active super admin is stopped with `403 PRIVILEGE_ESCALATION` before the invariant is ever evaluated. A super-admin caller reaches the invariant on both paths. The flowchart above focuses on the invariant and omits the privilege check; only the revoke path guarantees invariant-before-privilege ordering. To remove the current super admin, invite and activate a second one first.
+
+The guard counts with `MembershipRepository#existsActiveSuperAdminOtherThan`, which counts only `ACTIVE` platform memberships on the system `SUPER_ADMIN` role (`Role#isSuperAdmin`), so a custom role carrying the name never keeps the last real super admin company. Before either guard, both routes load their target through `MembershipRepository#findPlatformById`, so an organisation membership's id or an unknown id answers 404 `PLATFORM_ADMIN_NOT_FOUND`, and both check its state: suspend accepts only `ACTIVE`, and revoke only `PENDING`, `ACTIVE` or `SUSPENDED`; any other state answers 409 `INVALID_ADMIN_STATE`.
 
 ## No self-modification
 

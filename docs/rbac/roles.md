@@ -6,7 +6,7 @@ Both kinds live in one `roles` table, mapped by `model/rbac/Role.java` and polym
 
 ## System roles
 
-Two system roles exist today, both `is_system = true` and both minted with the *entire* permission set of their scope — but they hold it two different ways. **`SUPER_ADMIN`** is resolved live: `security/CustomUserDetailsService.java` (`loadAdminPrincipal`) grants the whole `PermissionRepository#findByScope(PLATFORM)` catalog to the principal whenever its role matches, so a newly-seeded `PLATFORM` permission reaches every super admin on the next request with **no backfill** (additive migrations also grant the row to the `SUPER_ADMIN` role, keeping the stored join complete for service-layer checks). The org **`Owner`** role is the opposite: it is minted with a *fixed* set of `role_permissions` rows, snapshotted once from `findByScope(FARM|BUYER)` at profile-creation time (`FarmServiceImpl#createFarm`, mirrored in `BuyerProfileServiceImpl`), and an org member's effective set is read back from those stored rows (`PermissionResolutionService` → `RolePermissionRepository#findByRole_Id`), never re-resolved. So a newly-seeded `FARM`/`BUYER` permission reaches only *newly-created* orgs — it does **not** flow to existing Owner roles without a backfill migration (the same Flyway path `V39` used to flip `mfa_required` on pre-existing Owner rows).
+Two system roles exist today, both `is_system = true` and both minted with the *entire* permission set of their scope — but they hold it two different ways. **`SUPER_ADMIN`** is resolved live: `security/CustomUserDetailsService.java` grants the whole `PermissionRepository#findByScope(PLATFORM)` catalog to the principal whenever its platform role is the system `SUPER_ADMIN` role, so a newly-seeded `PLATFORM` permission reaches every super admin on the next request with **no backfill** (additive migrations also grant the row to the `SUPER_ADMIN` role, keeping the stored join complete for service-layer checks). The org **`Owner`** role is the opposite: it is minted with a *fixed* set of `role_permissions` rows, snapshotted once from `findByScope(FARM|BUYER)` at profile-creation time (`FarmServiceImpl#createFarm`, mirrored in `BuyerProfileServiceImpl`), and an org member's effective set is read back from those stored rows (`PermissionResolutionService` → `RolePermissionRepository#findByRole_Id`), never re-resolved. So a newly-seeded `FARM`/`BUYER` permission reaches only *newly-created* orgs — it does **not** flow to existing Owner roles without a backfill migration (the same Flyway path `V39` used to flip `mfa_required` on pre-existing Owner rows).
 
 | Role | Tier (`OwnerType`) | Permission set | `mfaRequired` | Mutable at runtime? |
 | --- | --- | --- | --- | --- |
@@ -16,9 +16,11 @@ Two system roles exist today, both `is_system = true` and both minted with the *
 
 ### `SUPER_ADMIN` — the platform system role
 
-`SUPER_ADMIN` is seeded by the `V19__create_platform_admin_rbac.sql` migration as an `owner_type = PLATFORM`, `is_system = true` row. The first user to hold it is created at application boot by `bootstrap/SuperAdminBootstrapRunner.java` from the `app.bootstrap.super-admin.*` properties; the runner is **idempotent** — it skips when an active super admin already exists.
+`SUPER_ADMIN` is seeded by the `V19__create_platform_admin_rbac.sql` migration as an `owner_type = PLATFORM`, `is_system = true` row. The first user to hold it is created at application boot by `bootstrap/SuperAdminBootstrapRunner.java` from the `app.bootstrap.super-admin.*` properties; the runner is **idempotent** — it skips when an active super admin already exists, and it finds the role to attach with `RoleRepository#findByOwnerTypeAndIsSystemTrueAndName`, an exact-name lookup restricted to system roles.
 
-Its authority is resolved at request time, not stored as join rows. `security/CustomUserDetailsService.java` (`loadAdminPrincipal`) grants `ROLE_SUPER_ADMIN` plus the whole `findByScope(OwnerType.PLATFORM)` permission catalog whenever the principal's role name matches. That match is on the literal string in `model/rbac/PlatformRoleNames.java` (`SUPER_ADMIN`), which is therefore **load-bearing** — renaming the row without updating the constant would silently strip super-admin authorities from every super admin.
+Its authority is resolved at request time, not stored as join rows. `security/CustomUserDetailsService.java` grants `ROLE_SUPER_ADMIN` plus the whole `findByScope(OwnerType.PLATFORM)` permission catalog when the principal's platform membership is on the super-admin role. Since #408 the super admin is known by its **system role**, not by its name: `Role#isSuperAdmin()` is true only for a role that is both `is_system = true` and named exactly `SUPER_ADMIN` (the constant in `model/rbac/PlatformRoleNames.java`). A custom role named `SUPER_ADMIN` therefore grants nothing. That predicate is the only super-admin check in `CustomUserDetailsService`, `LoginContextResolverImpl`, `PlatformAdminService` and `OrgDeletionService`.
+
+The super-admin counts read the same rule. `MembershipRepository#countActiveSuperAdmins` (the bootstrap's skip check) and `#existsActiveSuperAdminOtherThan` (the last-super-admin guard) count only `ACTIVE` platform memberships on the system `SUPER_ADMIN` role, so a pending, suspended or revoked row, a custom role carrying the name, or an organisation's membership is never counted. The name, the system flag, the two queries and the bootstrap's finder change together: renaming the role needs a migration and a change to all of them.
 
 `SUPER_ADMIN` always requires MFA. The `mfa_required = true` invariant for every `PLATFORM`-scope role is enforced both server-side and by a database `CHECK` constraint (`V37__role_mfa_required.sql`); see [security invariants](security-invariants.md) for the enforcement detail.
 
@@ -34,10 +36,10 @@ create founder Member  (status = ACTIVE, role = Owner)
 emit FARM_CREATED / BUYER_CREATED audit
 ```
 
-The role's `name` is the display label `OWNER` from `model/rbac/OrgRoleNames.java`. Unlike the platform side, this name is **not** load-bearing: every org-tier authorization check keys on `Role.isSystem()`, never on the string. Unlike `SUPER_ADMIN`, the org `Owner` is minted with `mfaRequired = false` (`V39__org_owner_roles_drop_mfa_required.sql`), so org owners are not MFA-challenged at login — org-side MFA is opt-in per *custom* role.
+The role's `name` is the display label `OWNER` from `model/rbac/OrgRoleNames.java`. As on the platform side, the name alone is **not** load-bearing: every org-tier authorization check keys on `Role.isSystem()`, never on the string. Unlike `SUPER_ADMIN`, the org `Owner` is minted with `mfaRequired = false` (`V39__org_owner_roles_drop_mfa_required.sql`), so org owners are not MFA-challenged at login — org-side MFA is opt-in per *custom* role.
 
 !!! note "`is_system`, not the name, is the security signal"
-    The immutability and non-invitability checks below all test `Role.isSystem()`. The `OWNER` / `SUPER_ADMIN` name strings are display and (on the platform side only) principal-resolution labels. Never gate authorization on a role name in org-tier code.
+    The immutability and non-invitability checks below all test `Role.isSystem()`. The `OWNER` / `SUPER_ADMIN` name strings are labels: on the platform side the super admin is the *system* role that carries the name exactly, so a role that only shares the name grants nothing. Never gate authorization on a role name alone.
 
 The `Owner` role is **immutable** and **non-invitable** — no runtime path can edit it, delete it, invite a member onto it, or move a member off it. The exceptions that enforce this, and the paths that raise them:
 
@@ -71,6 +73,8 @@ Custom roles carry `is_system = false` and hold **only** the permissions granted
 - **`mfaRequired` is pinned `true`** server-side, regardless of caller input — the `PLATFORM`-must-MFA invariant.
 - **The admin-management bucket is super-admin-only.** Granting any of `PLATFORM::ADMIN::INVITE`, `PLATFORM::ADMIN::SUSPEND`, `PLATFORM::ADMIN::REVOKE`, `PLATFORM::ROLE::CREATE`, `PLATFORM::ROLE::UPDATE`, `PLATFORM::ROLE::DELETE` (the six-member `ADMIN_MGMT_PERMS` set) as a non-super-admin raises `PrivilegeEscalationException`. This is the platform path's *only* permission-based grant gate — `PlatformRoleService` does **not** run the org tier's caller-subset check (it never resolves the caller's effective set), so a non-super-admin holding `PLATFORM::ROLE::CREATE` can grant any *non-bucket* `PLATFORM` permission whether or not they hold it.
 - **Only `PLATFORM`-scoped, known permission codes are accepted** — an unknown code or a non-platform scope raises `InvalidPlatformRoleException` (400 `INVALID_PLATFORM_ROLE`). `deleteRole` refuses the seeded `SUPER_ADMIN` system row (`SystemRoleImmutableException`, 409) and refuses a role still held by active admins (`RoleHasActiveAdminsException`, 409).
+
+Platform role names are canonical: create and rename trim the name and upper-case it. Create refuses a name any platform role already holds, ignoring case. A rename refuses a name another platform role holds (400 `INVALID_PLATFORM_ROLE`), and a save whose name equals the stored name skips the check, so a role stays savable even when another row shares its name.
 
 ### No privilege escalation, at every grant point
 
@@ -143,7 +147,7 @@ Every role-mutation failure is a `DomainException` mapped to its HTTP status by 
 | `RoleNotFoundException` | `ROLE_NOT_FOUND` (404) | Mutate a non-existent org role |
 | `SystemRoleImmutableException` | `SYSTEM_ROLE_IMMUTABLE` (409) | Delete the platform `SUPER_ADMIN` system role |
 | `RoleHasActiveAdminsException` | `ROLE_HAS_ACTIVE_ADMINS` (409) | Delete a platform role still held by admins |
-| `InvalidPlatformRoleException` | `INVALID_PLATFORM_ROLE` (400) | Unknown/non-`PLATFORM` permission codes, or a non-platform role id |
+| `InvalidPlatformRoleException` | `INVALID_PLATFORM_ROLE` (400) | Unknown/non-`PLATFORM` permission codes, a non-platform role id, or a create or rename to a name another platform role holds |
 
 ## Where it lives
 
