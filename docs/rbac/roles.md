@@ -71,21 +71,25 @@ Custom roles carry `is_system = false` and hold **only** the permissions granted
 `service/admin/PlatformRoleService.java` is the platform analogue (e.g. an `Auditor` role). It differs from the org path in three ways:
 
 - **`mfaRequired` is pinned `true`** server-side, regardless of caller input — the `PLATFORM`-must-MFA invariant.
-- **The admin-management bucket is super-admin-only.** Granting any of `PLATFORM::ADMIN::INVITE`, `PLATFORM::ADMIN::SUSPEND`, `PLATFORM::ADMIN::REVOKE`, `PLATFORM::ROLE::CREATE`, `PLATFORM::ROLE::UPDATE`, `PLATFORM::ROLE::DELETE` (the six-member `ADMIN_MGMT_PERMS` set) as a non-super-admin raises `PrivilegeEscalationException`. This is the platform path's *only* permission-based grant gate — `PlatformRoleService` does **not** run the org tier's caller-subset check (it never resolves the caller's effective set), so a non-super-admin holding `PLATFORM::ROLE::CREATE` can grant any *non-bucket* `PLATFORM` permission whether or not they hold it.
+- **The admin-management bucket is super-admin-only.** Granting any of `PLATFORM::ADMIN::INVITE`, `PLATFORM::ADMIN::SUSPEND`, `PLATFORM::ADMIN::REVOKE`, `PLATFORM::ROLE::CREATE`, `PLATFORM::ROLE::UPDATE`, `PLATFORM::ROLE::DELETE` (the six-member `ADMIN_MGMT_PERMS` set) as a non-super-admin raises `PrivilegeEscalationException`. This check answers before the caller-subset rule, so the six stay super-admin-only even for a caller who holds them. Since #410 `PlatformRoleService` also runs the caller-subset rule (see below): a non-super-admin can grant a *non-bucket* `PLATFORM` permission only if they hold it.
 - **Only `PLATFORM`-scoped, known permission codes are accepted** — an unknown code or a non-platform scope raises `InvalidPlatformRoleException` (400 `INVALID_PLATFORM_ROLE`). `deleteRole` refuses the seeded `SUPER_ADMIN` system row (`SystemRoleImmutableException`, 409) and refuses a role still held by active admins (`RoleHasActiveAdminsException`, 409).
 
 Platform role names are canonical: create and rename trim the name and upper-case it. Create refuses a name any platform role already holds, ignoring case. A rename refuses a name another platform role holds (400 `INVALID_PLATFORM_ROLE`), and a save whose name equals the stored name skips the check, so a role stays savable even when another row shares its name.
 
 ### No privilege escalation, at every grant point
 
-On the **org tier**, a caller can never grant a permission they do not themselves hold — the caller-subset rule is checked at every place an org role's permission set is bound. (The platform tier is the exception: it enforces only the super-admin-only admin-management bucket, not caller-subset — see the row below.) The full diagram and rationale live in [security invariants](security-invariants.md). The enforcement points relevant to roles:
+On the **org tier**, a caller can never grant a permission they do not themselves hold — the caller-subset rule is checked at every place an org role's permission set is bound. Since #410 the platform tier enforces it too: on platform role create and update, and at every door that puts a person on a platform role (the rows below). There the super admin is exempt by its authority (`ROLE_SUPER_ADMIN`), not by a comparison of its rows, and the existing super-admin-only rules answer first: only a super admin grants the six admin-management codes, and only a super admin invites onto, resends an invite for or unsuspends on the system `SUPER_ADMIN` role. The full diagram and rationale live in [security invariants](security-invariants.md). The enforcement points relevant to roles:
 
 | Enforcement point | Source |
 | --- | --- |
 | Org role create | `OrgRoleService#createRole` → `enforceNoEscalation` |
 | Org role update / patch | `OrgRoleService#updateRole` / `#patchRole` |
 | Member role change (org) | `OrgMemberService#changeMemberRole` |
-| Platform role create / update | `PlatformRoleService` — **super-admin-only admin-management bucket only**; does not run the caller-subset check (see [security invariants](security-invariants.md)) |
+| Platform role create / update | `PlatformRoleService#createRole` / `#updateRole` → `enforceNoEscalation`, at the end of `resolveAndValidatePermissions` (after the unknown-code, `PLATFORM`-scope and super-admin-only admin-management checks, before the MFA rule). The **whole new list** must be within the caller's set, not only what it adds; an empty list passes and an update without `permissionCodes` is not checked (see [security invariants](security-invariants.md)) |
+| Platform admin invite (the re-invite of a revoked admin included) | `AdminInviteServiceImpl#invite` → `PermissionResolutionService#holdsEveryPermissionOf` on the target role |
+| Field-agent onboarding | `FieldAgentOnboardingServiceImpl` → `AdminInviteServiceImpl#inviteFieldAgent` → `PermissionResolutionService#holdsEveryPermissionOf` |
+| Platform invite resend | `AdminInviteServiceImpl#resendInvite` → `PermissionResolutionService#holdsEveryPermissionOf` (after the system-role guard, before the state check) |
+| Platform admin unsuspend | `PlatformAdminService#unsuspend` → `PermissionResolutionService#holdsEveryPermissionOf` on the admin's role as it now stands (after the `SUSPENDED` state check and the super-admin guard) |
 
 The caller's effective set is resolved fresh on each check by `service/rbac/PermissionResolutionService.java` — no cache, so a mid-session permission loss takes effect on the next mutation. See [permission resolution](authorization.md) for how that set is computed.
 

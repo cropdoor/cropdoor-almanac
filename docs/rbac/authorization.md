@@ -141,7 +141,7 @@ flowchart TD
     check -->|no| throw["PrivilegeEscalationException<br/>403 PRIVILEGE_ESCALATION<br/>lists the missing codes"]
 ```
 
-This is checked against the caller's **current** effective set, so a caller who has since lost a permission cannot propagate it forward through a role they created earlier. On the org tier it fires at every write that binds `role_permissions` (rows 1–4); the platform-role path (last row) is a different, weaker gate — a super-admin-only check on the admin-management bucket, with **no** caller-subset containment at all:
+This is checked against the caller's **current** effective set, so a caller who has since lost a permission cannot propagate it forward through a role they created earlier. On the org tier it fires at every write that binds `role_permissions` (rows 1–4). Since #410 the platform tier runs it too (the last rows), on platform role create and update and at the four doors that put a person on a platform role; there the super admin is exempt by its authority (`ROLE_SUPER_ADMIN`), not by a comparison of its rows, and the super-admin-only rules answer first:
 
 | Write site | `Class#method` | How |
 | --- | --- | --- |
@@ -149,7 +149,11 @@ This is checked against the caller's **current** effective set, so a caller who 
 | Update / patch org role | `OrgRoleService#updateRole`, `#patchRole` | re-checked against the caller's current set |
 | Reassign a member's role | `OrgMemberService#changeMemberRole` (`service/org/OrgMemberService.java`) | `hasAll(caller, newRolePermissionCodes)`, else `PrivilegeEscalationException` |
 | Invite a member into a role | `OrgMemberInviteService#invite` (`service/org/OrgMemberInviteService.java`) | `hasAll(caller, invitedRolePermissionCodes)` — the invited role's codes must be ⊆ the caller's set |
-| Create / update platform role | `PlatformRoleService#createRole`, `#updateRole` (`service/admin/PlatformRoleService.java`) | **No caller-subset check.** `resolveAndValidatePermissions` only verifies each code exists and is `PLATFORM`-scoped, then requires a super admin for the admin-management bucket (`PLATFORM::ADMIN::INVITE`/`SUSPEND`/`REVOKE`, `PLATFORM::ROLE::CREATE`/`UPDATE`/`DELETE` → `"Only SUPER_ADMIN may grant: …"`). A non-super-admin holding `PLATFORM::ROLE::CREATE`/`UPDATE` may grant any *non-bucket* `PLATFORM` permission they do not hold. |
+| Create / update platform role | `PlatformRoleService#createRole`, `#updateRole` (`service/admin/PlatformRoleService.java`) | `resolveAndValidatePermissions` verifies each code exists and is `PLATFORM`-scoped, then requires a super admin for the admin-management bucket (`PLATFORM::ADMIN::INVITE`/`SUSPEND`/`REVOKE`, `PLATFORM::ROLE::CREATE`/`UPDATE`/`DELETE` → `"Only SUPER_ADMIN may grant: …"`), then `enforceNoEscalation`: the **whole new list** must be ⊆ the caller's set (`"Cannot grant permissions you do not hold: […]"`, the codes sorted), before the MFA rule. An empty list passes; an update without `permissionCodes` is not checked. |
+| Invite a platform admin (the re-invite of a revoked admin included) | `AdminInviteServiceImpl#invite` (`service/admin/AdminInviteServiceImpl.java`) | after the system-role guard, `PermissionResolutionService#holdsEveryPermissionOf(caller, roleId)` |
+| Onboard a field agent | `FieldAgentOnboardingServiceImpl` → `AdminInviteServiceImpl#inviteFieldAgent` | the same `holdsEveryPermissionOf` check on the field role |
+| Resend a platform invite | `AdminInviteServiceImpl#resendInvite` | after the system-role guard and before the state check, `holdsEveryPermissionOf` |
+| Unsuspend a platform admin | `PlatformAdminService#unsuspend` (`service/admin/PlatformAdminService.java`) | after the `SUSPENDED` state check and the super-admin guard, `holdsEveryPermissionOf` on the admin's role as it now stands |
 
 Because it guards only writes that mutate `role_permissions`, Layer 3 is **not** a per-request admission gate — a plain read never reaches it.
 
