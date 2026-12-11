@@ -420,14 +420,14 @@ The Noop gateways are `@ConditionalOnProperty(..., havingValue = "noop")` and re
 
 ### Local boot recipe and seeded logins
 
-The local profile already pins `provider=noop` and a short clearance window (`cropdoor.payments.payout.clearance-window=PT5M`, vs. base `P7D`), so a payout clears in five minutes. The live-verify recipe boots with `./mvnw spring-boot:run`, layering the seeder and magic-login admin on top by passing these flags through `-Dspring-boot.run.arguments`: `--app.bootstrap.seed-test-data.enabled=true`, `--app.bootstrap.seed-test-data.shared-password=ReceiptVerify1!`, `--app.bootstrap.seed-test-data.magic-otp=123456`, `--app.bootstrap.seed-test-data.magic-login-phones=+233500000021`, `--cropdoor.auth.phone-gate.enabled=false`, and (Mode A only) `--cropdoor.payments.gateways.paystack.webhook-signing-secret=cropdoorlocalwebhook`. The table explains each:
+The local profile already pins `provider=noop` and a short clearance window (`cropdoor.payments.payout.clearance-window=PT5M`, vs. base `P7D`), so a payout clears in five minutes. The live-verify recipe boots with `./mvnw spring-boot:run`, layering the seeder and magic-login admin on top by passing these flags through `-Dspring-boot.run.arguments`: `--app.bootstrap.seed-test-data.enabled=true`, `--app.bootstrap.seed-test-data.shared-password=<shared password>`, `--app.bootstrap.seed-test-data.magic-otp=<magic code>`, `--app.bootstrap.seed-test-data.magic-login-phones=<admin phone, E.164>`, `--cropdoor.auth.phone-gate.enabled=false`, and (Mode A only) `--cropdoor.payments.gateways.paystack.webhook-signing-secret=<a value you choose>`. The table explains each:
 
 | Flag | Why |
 |---|---|
 | `seed-test-data.enabled=true` | Seed buyers/farmers/admin |
-| `seed-test-data.shared-password=<pw>` | Shared password for all seeded logins |
-| `seed-test-data.magic-otp=123456` | OTP value issued to allowlisted phones (suppresses SMS) |
-| `seed-test-data.magic-login-phones=+233500000021` | Allowlists `fe.admin@cropdoor.test`'s phone so its login OTP is `123456` and SMS is suppressed — enables 2-step admin MFA over plain HTTP. E.164 required |
+| `seed-test-data.shared-password=<shared password>` | Shared password for all seeded logins |
+| `seed-test-data.magic-otp=<magic code>` | OTP value issued to allowlisted phones (suppresses SMS) |
+| `seed-test-data.magic-login-phones=<admin phone, E.164>` | Allowlists the seeded full admin's phone so its login OTP is the magic code and SMS is suppressed — enables 2-step admin MFA over plain HTTP. E.164 required |
 | `auth.phone-gate.enabled=false` | Skip the phone-verification gate |
 | `gateways.paystack.webhook-signing-secret=<known>` | **Mode A only.** A value *you* choose so you can compute the HMAC (overrides `.env`, harmless under Noop) |
 
@@ -435,13 +435,13 @@ The local profile already pins `provider=noop` and a short clearance window (`cr
 |---|---|---|
 | `buyer1@cropdoor.test` | buyer | none (single-step) |
 | `farmer1@cropdoor.test` | farmer | none (single-step) |
-| `fe.admin@cropdoor.test` (phone `+233500000021`) | `FE_TEST_ADMIN` — all PLATFORM permissions | 2-step MFA, OTP `123456` |
+| The seeded full admin (its login and phone live in the backend's seed configuration) | `FE_TEST_ADMIN` — all PLATFORM permissions | 2-step MFA, OTP = the magic code |
 
 The `FE_TEST_ADMIN` role carries every PLATFORM permission (so it reaches all the financial admin endpoints) but is deliberately **not** the system `SUPER_ADMIN` role; the attachment is gated on the magic-login allowlist, so a known-shared-password full admin never lands in an env (e.g. prod) that leaves the allowlist empty.
 
 ### Mode A — self-signed webhooks
 
-Paystack signs every webhook with `HMAC-SHA512` over the raw request bytes, hex-encoded into `x-paystack-signature`. In a shell you reproduce `PaystackWebhookSimulator` by computing `HMAC-SHA512(rawBody, webhookSecret)` (hex) with `python3` — keying it on the `cropdoorlocalwebhook` secret from the boot recipe — and passing the digest as the `x-paystack-signature` header; the committed `docs/runbooks/ngrok-paystack-live-testing.md` carries the exact one-liner.
+Paystack signs every webhook with `HMAC-SHA512` over the raw request bytes, hex-encoded into `x-paystack-signature`. In a shell you reproduce `PaystackWebhookSimulator` by computing `HMAC-SHA512(rawBody, webhookSecret)` (hex) with `python3` — keying it on the signing secret you chose in the boot recipe — and passing the digest as the `x-paystack-signature` header; the committed `docs/runbooks/ngrok-paystack-live-testing.md` carries the exact one-liner.
 
 Place an **ONLINE** order (omit `paymentMethod` ⇒ ONLINE/escrow, refundable; POD/cash is not), then `POST /v1/buyer/orders/{orderId}/checkout` to mint a `PENDING` payment whose `reference` is the charge ref. Self-`POST` each terminal event to `localhost:8080/v1/webhooks/paystack` with `Content-Type: application/json` and the computed `x-paystack-signature` header; the `event` field uses the exact `case` labels in `PaystackEventDispatcher#dispatch`. A `charge.success` body carries `data.reference` (the charge ref), `data.status="success"`, `data.amount` and `data.fees` in pesewas, `data.currency="GHS"`, and `data.channel` (e.g. `mobile_money`) — it drives the payment to `COMPLETED` and the receipt to `PAID`. A `refund.processed` body carries `data.status="processed"`, `data.currency="GHS"`, and the charge ref under `data.transaction.reference` — it drives the refund to `PROCESSED` and issues the credit note.
 
@@ -505,7 +505,7 @@ sequenceDiagram
 
 ### State the happy path can't reach locally
 
-Some states cannot be produced by the local happy path. The discipline: **set it directly via `docker exec <pg> psql` rather than skipping the check — and say you did.** Against the dev Postgres container (`postgres-cropdoor`, port `5434`), run `docker exec postgres-cropdoor psql -U cropdoor_admin -d cropdoor_db -tAc "<sql>"`, substituting one of the statements below:
+Some states cannot be produced by the local happy path. The discipline: **set it directly via `docker exec <pg> psql` rather than skipping the check — and say you did.** Against the dev Postgres container (`<pg-container>`), run `docker exec <pg-container> psql -U <db-user> -d <db-name> -tAc "<sql>"`, substituting one of the statements below:
 
 | You need… | SQL |
 |---|---|
@@ -578,4 +578,4 @@ Items #2 and #3 are *built but disabled* — going live means flipping the `enab
 
 ### Postman handoff
 
-Every payment feature ships a hand-authored Postman v2.1 collection at `docs/postman_collections/cropdoor-<feature>.postman_collection.json` (gitignored) — the FE/QA handoff artifact. The `info.description` is the runbook (numbered steps, the admin-MFA recipe, seeded logins, the IDs-are-DB-specific note); collection variables pre-fill `baseUrl`, one `<actor>Token` per actor, credentials, and every path/query id from the seeded dev DB. Every login request's `test` script captures its token — `pm.collectionVariables.set('buyerToken', pm.response.json().data.accessToken);` (note `.data.` — all responses are `ApiResponse<T>`). Admin login is two requests: step 1 `POST /v1/auth/login` captures `challengeId`, step 2 `POST /v1/auth/login/mfa/verify {challengeId, "123456"}` captures `adminToken`. Validate (`python3 -c "import json; json.load(open(...))"`) then drive the flow against the running app.
+Every payment feature ships a hand-authored Postman v2.1 collection at `docs/postman_collections/cropdoor-<feature>.postman_collection.json` (gitignored) — the FE/QA handoff artifact. The `info.description` is the runbook (numbered steps, the admin-MFA recipe, seeded logins, the IDs-are-DB-specific note); collection variables pre-fill `baseUrl`, one `<actor>Token` per actor, credentials, and every path/query id from the seeded dev DB. Every login request's `test` script captures its token — `pm.collectionVariables.set('buyerToken', pm.response.json().data.accessToken);` (note `.data.` — all responses are `ApiResponse<T>`). Admin login is two requests: step 1 `POST /v1/auth/login` captures `challengeId`, step 2 `POST /v1/auth/login/mfa/verify {challengeId, "<magic code>"}` captures `adminToken`. Validate (`python3 -c "import json; json.load(open(...))"`) then drive the flow against the running app.

@@ -92,7 +92,7 @@ The flag is genuinely per-role and configurable by design — not a static "admi
 
 ## Magic-login: the dev-only OTP shortcut
 
-Passing admin MFA over plain HTTP in local and integration-test runs would otherwise require a real SMS. The magic-login path removes that dependency for **allowlisted phones only**. In `OtpServiceImpl#sendOtpText`, which both sends use (`sendOtp` for the anonymous doors, `sendOtpToUser` for MFA and the other doors that hold the account), when the phone is on the magic-login allowlist the code becomes a fixed operator-supplied value (`123456` in the local recipe) instead of a random draw, and the SMS/voice dispatch is **suppressed** — the code is persisted (hashed) and the `otpSent` audit is emitted exactly as normal, but nothing is handed to a provider.
+Passing admin MFA over plain HTTP in local and integration-test runs would otherwise require a real SMS. The magic-login path removes that dependency for **allowlisted phones only**. In `OtpServiceImpl#sendOtpText`, which both sends use (`sendOtp` for the anonymous doors, `sendOtpToUser` for MFA and the other doors that hold the account), when the phone is on the magic-login allowlist the code becomes a fixed operator-supplied value (set by `seed-test-data.magic-otp` in the local recipe) instead of a random draw, and the SMS/voice dispatch is **suppressed** — the code is persisted (hashed) and the `otpSent` audit is emitted exactly as normal, but nothing is handed to a provider.
 
 The gate is deliberately narrow and dead by default:
 
