@@ -338,7 +338,7 @@ def read_history(root: Path, base: str) -> History:
     if merge_base.returncode != 0:
         raise CannotRun("--base: the ref shares no history with HEAD")
     point = merge_base.stdout.decode("ascii").strip()
-    diff = git(root, "diff", "--unified=0", "--no-color", "--no-ext-diff", "-M",
+    diff = git(root, "diff", "--text", "--unified=0", "--no-color", "--no-ext-diff", "-M",
                "--src-prefix=a/", "--dst-prefix=b/", point)
     names = git(root, "diff", "--name-status", "-z", "-M", point)
     untracked = git(root, "ls-files", "-z", "--others", "--exclude-standard")
@@ -388,8 +388,9 @@ def show_at(root: Path, base: str, name: str) -> str | None:
 
 
 def changed_lines(diff: str) -> dict[str, set[int]]:
-    """The new-side line numbers of every hunk, by page; a file's header runs from "diff --git" to
-    its first hunk, so an added line that starts with "+++" is never taken for a header."""
+    """The new-side line numbers of every hunk, by page; a deletion marks the lines around it. A file's
+    header runs from "diff --git" to its first hunk, so an added line that starts with "+++" is never
+    taken for a header."""
     changed: dict[str, set[int]] = {}
     path = None
     in_header = False
@@ -409,7 +410,8 @@ def changed_lines(diff: str) -> dict[str, set[int]]:
         in_header = False
         if path is not None:
             start, count = int(hunk["start"]), int(hunk["count"] or 1)
-            changed.setdefault(path, set()).update(range(start, start + count))
+            lines = range(start, start + count) if count else (start, start + 1)
+            changed.setdefault(path, set()).update(lines)
     return changed
 
 
@@ -457,6 +459,8 @@ def scan_text(page: str, text: str, context: Context,
     fence: Fence | None = None
     lines = split_lines(text)
     for number, line in enumerate(lines, 1):
+        if "\0" in line:
+            raise CannotRun(f"{page}:{number}: a NUL byte; a text file must not hold one")
         try:
             if markdown:
                 fence = track_fence(page, number, line, fence, findings, blocks)
@@ -817,6 +821,10 @@ MERMAID_BLOCK = f"```mermaid\nflowchart TD\n  A[{MARKER}] --> B\n```\n"
 TWO_FENCES = FENCED_PYTHON + "\n" + FENCED_PYTHON
 DRIFT_BASELINE_TEXT = "# report\tpage\titem\n# totals\tmappings=1\nroutes\tapi/one.md\tGET /v1/one\n"
 DRIFT_PENDING_TEXT = "# page\tpart\napi/one.md\tW9\n"
+SWAP_BEFORE = (f"```mermaid\nflowchart TD\n  A[{MARKER} --> B\n```\n\n"
+               "```mermaid\nsequenceDiagram\n  participant P\n  activate P\n  deactivate P\n```\n")
+SWAP_AFTER = (f"```mermaid\nflowchart TD\n  A[{MARKER}] --> B\n```\n\n"
+              "```mermaid\nsequenceDiagram\n  participant P\n  deactivate P\n```\n")
 BUILD_SITE = ("site_name: Fixture\nsite_url: https://almanac.fixture.invalid/\nvalidation:\n  omitted_files: warn\n"
               "  absolute_links: warn\n  unrecognized_links: warn\n  anchors: warn\n")
 
@@ -1073,6 +1081,18 @@ FIXTURES = [
                    ("docs/index.md", f"# Home\n\n[k2](k2.md#{MARKER})\n")), build=True),
     Fixture("K3", "--build: a clean build passes", f"# K3\n\nPlain {MARKER}\n",
             output=("build: mkdocs exit 0, 0 warning(s)",), files=(("mkdocs.yml", BUILD_SITE),), build=True),
+    Fixture("G1", "--base: a line deleted inside a mermaid block counts for the block (a swap between two blocks)",
+            SWAP_AFTER, 1, ((MERMAID, 6),), output=("on a changed line: mermaid does not parse, g1.md:6",),
+            baseline=("mermaid does not parse\tg1.md\t1\tW0",),
+            base=(("docs/g1.md", SWAP_BEFORE), (BASELINE, FIXTURE_BASELINE + "mermaid does not parse\tg1.md\t1\tW0\n"))),
+    Fixture("G2", "a NUL byte in a text file stops the run", f"Plain {MARKER}\nNul \x00 here\n", 2,
+            output=("g2.md:2: a NUL byte; a text file must not hold one",)),
+    Fixture("G3", "--base: a changed line on a page git would diff as binary",
+            f"Server gone {MARKER}\nText 198.51.100.25\n", 1, ((IP_ADDRESS, 2),),
+            output=("on a changed line: IP address, g3.md:2",), baseline=("IP address\tg3.md\t1\tW0",),
+            files=((".git/info/attributes", "*.md -diff\n"),),
+            base=(("docs/g3.md", f"Server 192.0.2.21 {MARKER}\nText\n"), (".git/info/attributes", "*.md -diff\n"),
+                  (BASELINE, FIXTURE_BASELINE + "IP address\tg3.md\t1\tW0\n"))),
 ]
 
 
