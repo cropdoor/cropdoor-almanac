@@ -41,6 +41,7 @@ Exit:  0 within the baseline (or every self-check fixture passes, or the build i
 """
 import argparse
 import contextlib
+import html
 import importlib.util
 import io
 import ipaddress
@@ -93,13 +94,13 @@ EMAIL_SHAPE = re.compile(
     r"(?P<domain>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![A-Za-z0-9-])")
 EXAMPLE_DOMAINS = ("example.com", "example.org", "example.net")
 IPV4 = re.compile(r"(?<![A-Za-z0-9.])\d{1,3}(?:\.\d{1,3}){3}(?![A-Za-z0-9]|\.\d)")
-IPV6_CANDIDATE = re.compile(r"(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
+IPV6_CANDIDATE = re.compile(r"(?<![A-Za-z0-9:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![A-Za-z0-9:])")
 GUID_SHAPE = re.compile(
     r"(?<![0-9A-Za-z])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
     r"(?![0-9A-Za-z])")
 SECRET_SHAPE = re.compile(
-    r"(?<![\w-])(?:[sp]k_(?:live|test)_[A-Za-z0-9]{20,}|gh[po]_[A-Za-z0-9]{20,}|github_pat_\w{20,}"
-    r"|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----)(?![\w-])")
+    r"(?<![A-Za-z0-9-])(?:[sp]k_(?:live|test)_[A-Za-z0-9]{20,}|gh[po]_[A-Za-z0-9]{20,}|github_pat_\w{20,}"
+    r"|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----)(?![A-Za-z0-9-])")
 PORT_HOST = re.compile(
     r"(?<![A-Za-z0-9_.%+:/{-])(?P<host>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):(?P<port>[1-9]\d{0,4})"
     r"(?![A-Za-z0-9:]|[.-]\d)")
@@ -117,7 +118,7 @@ TUNNEL_SUFFIXES = (
     "ngrok-free.app", "ngrok-free.dev", "ngrok.app", "ngrok.dev", "ngrok.io",
     "trycloudflare.com", "loca.lt")
 HOST_NAME = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+")
-HELPER_LINE = re.compile(r"(?P<page>[^:\s]+):(?P<line>\d+): mermaid does not parse( \(block line \d+\))?")
+HELPER_LINE = re.compile(r"(?P<page>.+?):(?P<line>\d+): mermaid does not parse( \(block line \d+\))?")
 BLOCKQUOTE = re.compile(r"^(\s*>)+ ?")
 FENCE_RUN = re.compile(r"`{3,}|~{3,}")
 MARKDOWN_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
@@ -231,9 +232,9 @@ def run(root: Path, helper: list[str] | None, base: str | None) -> int:
     history = read_history(root, base) if base else None
     findings: list[Finding] = []
     blocks: list[MermaidBlock] = []
-    for page, path, markdown in files:
+    for page, path, markdown, references in files:
         scan_context = context if path != ALLOWLIST else replace(context, used=set())
-        page_findings, page_blocks = scan_text(page, read_text(root, path), scan_context, markdown)
+        page_findings, page_blocks = scan_text(page, read_text(root, path), scan_context, markdown, references)
         findings.extend(page_findings)
         blocks.extend(page_blocks)
     print(f"files: {len(files)} scanned")
@@ -243,7 +244,7 @@ def run(root: Path, helper: list[str] | None, base: str | None) -> int:
             print(f"allowlist: unused {host}{prefix}")
         if history is not None and (host, prefix) not in history.allow:
             print(f"allowlist: new {host}{prefix} (for review)")
-    return compare(findings, baseline, {page for page, _, _ in files}, history)
+    return compare(findings, baseline, {page for page, _, _, _ in files}, history)
 
 
 def build(root: Path, site: Path) -> int:
@@ -287,8 +288,9 @@ def warning_kind(message: str) -> str:
     return "mkdocs: other"
 
 
-def list_files(root: Path) -> list[tuple[str, str, bool]]:
-    """Each file to scan: its page name, its path from the root, and whether it is markdown."""
+def list_files(root: Path) -> list[tuple[str, str, bool, bool]]:
+    """Each file to scan: its page name, its path from the root, whether it is markdown, and whether
+    HTML character references are decoded in it (markdown and HTML)."""
     listing = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
     if listing.returncode != 0:
         raise CannotRun("not a git checkout: the page check scans the files git would ship")
@@ -304,7 +306,7 @@ def list_files(root: Path) -> list[tuple[str, str, bool]]:
         if page in names:
             raise CannotRun(f"{path}: the same page name as {names[page]}")
         names[page] = path
-        files.append((page, path, kind == "markdown"))
+        files.append((page, path, kind == "markdown", kind == "markdown" or path.lower().endswith(".html")))
     return files
 
 
@@ -451,10 +453,11 @@ def split_lines(text: str) -> list[str]:
     return [line.removesuffix("\r") for line in lines]
 
 
-def scan_text(page: str, text: str, context: Context,
-              markdown: bool) -> tuple[list[Finding], list[MermaidBlock]]:
-    """Scans every line, fenced or not, for values, after removing markdown's backslash escapes.
-    On a markdown file it also tracks fences; a fence still open at the end is an unclosed fence."""
+def scan_text(page: str, text: str, context: Context, markdown: bool,
+              references: bool) -> tuple[list[Finding], list[MermaidBlock]]:
+    """Scans every line, fenced or not, for values, after removing markdown's backslash escapes and,
+    on markdown and HTML, decoding HTML character references. On a markdown file it also tracks
+    fences; a fence still open at the end is an unclosed fence."""
     findings: list[Finding] = []
     blocks: list[MermaidBlock] = []
     fence: Fence | None = None
@@ -465,7 +468,8 @@ def scan_text(page: str, text: str, context: Context,
         try:
             if markdown:
                 fence = track_fence(page, number, line, fence, findings, blocks)
-            findings.extend(scan_values(page, number, MARKDOWN_ESCAPE.sub(r"\1", line), context))
+            value_line = MARKDOWN_ESCAPE.sub(r"\1", line)
+            findings.extend(scan_values(page, number, html.unescape(value_line) if references else value_line, context))
         except CannotRun:
             raise
         except Exception as ex:
@@ -604,8 +608,8 @@ def judge_bare_host(match: re.Match[str], line: str, context: Context) -> tuple[
 def classify_host(host: str, line: str, end: int, context: Context) -> tuple[str, ...]:
     """Loopback or private, then tunnel, then the almanac's own address, then the reserved example
     domains, then the allowlist; anything else is an environment host. An allowlist prefix matches
-    the path after the host only at a / boundary, and never a path with a . or .. segment (%2e
-    decoded), which could climb out of it."""
+    the path after the host only at a / boundary, and never a path with a . or .. segment (split on
+    / and \, %2e decoded), which could climb out of it."""
     if host == "localhost" or host.endswith(PRIVATE_SUFFIXES):
         return (LOOPBACK,)
     if within(host, TUNNEL_SUFFIXES):
@@ -614,7 +618,7 @@ def classify_host(host: str, line: str, end: int, context: Context) -> tuple[str
         return ()
     path_match = URL_PATH.match(line, end)
     path = path_match[0] if path_match else ""
-    if any(segment in (".", "..") for segment in re.sub("%2e", ".", path, flags=re.IGNORECASE).split("/")):
+    if any(segment in (".", "..") for segment in re.split(r"[/\\]", re.sub("%2e", ".", path, flags=re.IGNORECASE))):
         path = ""
     for allowed, prefix in context.allow:
         if host == allowed and (not prefix or path == prefix or path.startswith(prefix + "/")):
@@ -859,6 +863,8 @@ FIXTURES = [
     Fixture("P13c", "an encoded .. segment under the allowlisted prefix",
             f"See https://git.fixture.invalid/acme/%2e%2e/{MARKER}\nSee https://git.fixture.invalid/acme/%2E%2E/{MARKER}\n",
             1, ((ENVIRONMENT, 1), (ENVIRONMENT, 2))),
+    Fixture("P13d", "backslash .. segments under the allowlisted prefix",
+            f"See https://git.fixture.invalid/acme/x\\\\..\\\\..\\\\{MARKER}\n", 1, ((ENVIRONMENT, 1),)),
     Fixture("P14", "a flowchart with an unclosed bracket",
             f"```mermaid\nflowchart TD\n  A[{MARKER} --> B\n```\n", 1, ((MERMAID, 1),)),
     Fixture("P14b", "an unknown diagram type, with the marker in the block",
@@ -974,6 +980,15 @@ FIXTURES = [
             1, ((ENVIRONMENT, 1), (ENVIRONMENT, 2))),
     Fixture("U5", "a phone inside _ and __", f"_022 222 2222_ {MARKER}\n__022 222 2222__ {MARKER}\n",
             1, ((PHONE, 1), (PHONE, 2))),
+    Fixture("U6", "an IPv6 address inside _ and __", f"_2001:db8::11_ {MARKER}\n__2001:db8::12__ {MARKER}\n",
+            1, ((IP_ADDRESS, 1), (IP_ADDRESS, 2))),
+    Fixture("U7", "a secret inside _ and __", f"_sk_live_{MARKER}0000000000000_\n__sk_live_{MARKER}0000000000000__\n",
+            1, ((SECRET, 1), (SECRET, 2))),
+    Fixture("H12", "a host, an IP address and an email written with HTML character references",
+            f"Host {MARKER}&#46;cloudapp&#46;invalid\nServer 198&#46;51&#46;100&#46;30 {MARKER}\n"
+            f"Mail {MARKER}&#64;zqx-mail.invalid\n", 1, ((ENVIRONMENT, 1), (IP_ADDRESS, 2), (EMAIL, 3))),
+    Fixture("M1", "a broken mermaid block on a page whose name has a space",
+            f"```mermaid\nflowchart TD\n  A[{MARKER} --> B\n```\n", 1, ((MERMAID, 1),), path="docs/m1 page.md"),
     Fixture("H1", "two phones joined by a slash", f"Call 022 222 2222 / 033 333 3333 ({MARKER}).\n",
             1, ((PHONE, 1), (PHONE, 1))),
     Fixture("H2", "a phone after a list number", f"1. 022 222 2222 ({MARKER})\n", 1, ((PHONE, 1),)),
