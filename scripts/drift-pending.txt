@@ -1,4 +1,6 @@
-# page under docs/ <tab> the part that writes it; a part removes its own line in the PR that writes the page (W spec §4.2)
+# page under docs/ <tab> the part that writes it. A part removes its own line in the PR that writes the page; a PR
+# may only remove lines, and with --base scripts/check-pages.py fails a line added against the base. See the almanac's
+# contributing page.
 api/index.md	W1a
 api/delivery-and-field.md	W1a
 api/admin-orders.md	W1a
@@ -10,4 +12,5 @@ api/chat.md	W2b
 api/admin-money.md	W2c
 api/admin-platform.md	W2d
 api/admin-field-operations.md	W2e
+# domain/order-delivery-notifications.md exists; W5b writes its kinds table, which this line waits for.
 domain/order-delivery-notifications.md	W5b

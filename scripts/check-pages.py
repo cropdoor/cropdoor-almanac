@@ -49,6 +49,7 @@ HELPER = SCRIPT_DIR / "mermaid-parse.mjs"
 NODE_MODULES = SCRIPT_DIR / "node_modules"
 BASELINE = "scripts/page-check-baseline.txt"
 ALLOWLIST = "scripts/page-check-allow.txt"
+DRIFT_LISTS = ("scripts/drift-baseline.txt", "scripts/drift-pending.txt")
 MARKER = "ZQXMARK"
 
 LABELLED_FENCE = "labelled fence"
@@ -169,13 +170,14 @@ class Context:
 @dataclass
 class History:
     """What the base says: its baseline (None when it has none), its allowlist entries, the lines this
-    change adds or edits by page, the pages it renames (new page to old page), and the pages not yet
-    added to git, every line of which is new."""
+    change adds or edits by page, the pages it renames (new page to old page), the pages not yet
+    added to git, every line of which is new, and the lines the drift lists gained."""
     baseline: dict[tuple[str, str], int] | None
     allow: set[tuple[str, str]]
     changed: dict[str, set[int]]
     renamed: dict[str, str]
     untracked: set[str]
+    drift_added: list[str]
 
 
 def main(argv: list[str] | None = None, helper: list[str] | None = None) -> int:
@@ -279,7 +281,20 @@ def read_history(root: Path, base: str) -> History:
         raise CannotRun("--base: git cannot diff the base with the working tree")
     return History(baseline, allow, changed_lines(diff.stdout.decode("utf-8", "replace")),
                    renames(names.stdout.decode("utf-8", "replace")),
-                   {page_name(path) for path in untracked.stdout.decode("utf-8", "replace").split("\0") if path})
+                   {page_name(path) for path in untracked.stdout.decode("utf-8", "replace").split("\0") if path},
+                   [added for name in DRIFT_LISTS for added in drift_growth(root, base, name)])
+
+
+def drift_growth(root: Path, base: str, name: str) -> list[str]:
+    """The lines a drift list gained against the base, by number; comments (the totals line among
+    them) and a list the base did not have are not compared."""
+    before = show_at(root, base, name)
+    if before is None or not (root / name).is_file():
+        return []
+    kept = {line.rstrip() for line in split_lines(before) if line.strip() and not line.startswith("#")}
+    return [f"drift list grew: {name} line {number}: a PR may only remove lines"
+            for number, line in enumerate(split_lines(read_text(root, name)), 1)
+            if line.strip() and not line.startswith("#") and line.rstrip() not in kept]
 
 
 def renames(name_status: str) -> dict[str, str]:
@@ -653,6 +668,7 @@ def compare(findings: list[Finding], baseline: dict[tuple[str, str], int], prese
                             "lower the line")
     if history is not None:
         problems.extend(growth(baseline, history))
+        problems.extend(history.drift_added)
     for line in problems:
         print(line)
     print(f"baseline: {len(baseline)} line(s)")
@@ -733,6 +749,8 @@ FIXTURE_BASELINE = "# rule <tab> page <tab> count <tab> removing part\n"
 FENCED_PYTHON = f"```python\nprint('{MARKER}')\n```\n"
 MERMAID_BLOCK = f"```mermaid\nflowchart TD\n  A[{MARKER}] --> B\n```\n"
 TWO_FENCES = FENCED_PYTHON + "\n" + FENCED_PYTHON
+DRIFT_BASELINE_TEXT = "# report\tpage\titem\n# totals\tmappings=1\nroutes\tapi/one.md\tGET /v1/one\n"
+DRIFT_PENDING_TEXT = "# page\tpart\napi/one.md\tW9\n"
 
 
 def fake_helper(*statements: str) -> str:
@@ -965,6 +983,18 @@ FIXTURES = [
             output=("on a changed line: IP address, f6.md:1",), baseline=("IP address\tf6.md\t1\tW0",),
             base=((BASELINE, FIXTURE_BASELINE + "IP address\tf6.md\t1\tW0\n"),),
             edits=(("docs/f6.md", f"Server 192.0.2.20 {MARKER}\n"),)),
+    Fixture("R1", "--base: a line added to the drift baseline fails", f"Plain {MARKER}\n", 1,
+            output=("drift list grew: scripts/drift-baseline.txt line 4",),
+            files=(("scripts/drift-baseline.txt", DRIFT_BASELINE_TEXT + "routes\tapi/two.md\tGET /v1/two\n"),),
+            base=(("scripts/drift-baseline.txt", DRIFT_BASELINE_TEXT),)),
+    Fixture("R2", "--base: a line added to the pending list fails", f"Plain {MARKER}\n", 1,
+            output=("drift list grew: scripts/drift-pending.txt line 3",),
+            files=(("scripts/drift-pending.txt", DRIFT_PENDING_TEXT + "api/two.md\tW9\n"),),
+            base=(("scripts/drift-pending.txt", DRIFT_PENDING_TEXT),)),
+    Fixture("R3", "--base: a changed totals line and a removed line pass", f"Plain {MARKER}\n",
+            output=("within baseline",),
+            files=(("scripts/drift-baseline.txt", "# report\tpage\titem\n# totals\tmappings=2\n"),),
+            base=(("scripts/drift-baseline.txt", DRIFT_BASELINE_TEXT),)),
 ]
 
 

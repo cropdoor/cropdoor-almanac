@@ -1,4 +1,5 @@
-# report <tab> page <tab> item; a PR may only remove lines, except the totals line (W spec §4.2)
+# report <tab> page <tab> item. A PR may only remove lines; the totals line is the one line it may edit.
+# With --base, scripts/check-pages.py fails a line added against the base. See the almanac's contributing page.
 # totals	mappings=307	gates=248	authority=134	farm=43	buyer=41	own-org=28	super-admin=2	inline=37	codes=98	kinds=51	errorCodes=232
 permissions	rbac/permission-catalog.md	BUYER::BASKET::MANAGE
 permissions	rbac/permission-catalog.md	BUYER::DISPUTE::CREATE
