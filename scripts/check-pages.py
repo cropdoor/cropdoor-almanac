@@ -27,7 +27,10 @@ import argparse
 import contextlib
 import io
 import ipaddress
+import json
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 from collections import Counter
@@ -35,6 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+HELPER = SCRIPT_DIR / "mermaid-parse.mjs"
+NODE_MODULES = SCRIPT_DIR / "node_modules"
 BASELINE = "scripts/page-check-baseline.txt"
 ALLOWLIST = "scripts/page-check-allow.txt"
 MARKER = "ZQXMARK"
@@ -82,6 +87,7 @@ TUNNEL_SUFFIXES = (
     "ngrok-free.app", "ngrok-free.dev", "ngrok.app", "ngrok.dev", "ngrok.io",
     "trycloudflare.com", "loca.lt")
 HOST_NAME = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+")
+HELPER_LINE = re.compile(r"(?P<page>[^:\s]+):(?P<line>\d+): mermaid does not parse( \(block line \d+\))?")
 SITE_URL = re.compile(r"^site_url:[ \t]*['\"]?(?P<url>[^'\"\s#]+)", re.MULTILINE)
 PHONE_SHAPE = re.compile(
     r"(?<![\w+])(?<!\d[ -])\+\d(?:[ -]?\d){9,14}(?![ -]?\d)(?!\w)"
@@ -149,8 +155,8 @@ def run(root: Path, helper: list[str] | None) -> int:
         page_findings, page_blocks = scan_file(page, path, context)
         findings.extend(page_findings)
         blocks.extend(page_blocks)
-    findings.extend(parse_mermaid(blocks, helper))
     print(f"pages: {len(pages)} scanned")
+    findings.extend(parse_mermaid(blocks, helper))
     return compare(findings, baseline, {page for page, _ in pages})
 
 
@@ -354,7 +360,35 @@ def read_tab_file(root: Path, name: str) -> list[tuple[int, list[str]]]:
 
 
 def parse_mermaid(blocks: list[MermaidBlock], helper: list[str] | None) -> list[Finding]:
-    return []
+    """Hands every block to the Node helper and relays only lines of its fixed pattern.
+
+    Any other stdout or stderr line, an exit other than 0 or 1, or a line naming a block that was
+    not sent exits 2 without the helper's text: its messages could quote a block. A missing node or
+    node_modules exits 2 too; the parse is never skipped.
+    """
+    if helper is None:
+        node = shutil.which("node")
+        if node is None or not (NODE_MODULES / "mermaid").is_dir() or not (NODE_MODULES / "jsdom").is_dir():
+            raise CannotRun("cannot run the mermaid parse: run npm ci --prefix scripts")
+        helper = [node, str(HELPER)]
+    if not blocks:
+        print("mermaid: 0 parsed, 0 failed")
+        return []
+    request = json.dumps([{"page": block.page, "line": block.line, "body": block.body} for block in blocks])
+    try:
+        result = subprocess.run(helper, input=request, capture_output=True, text=True,
+                                encoding="utf-8", timeout=600, check=False)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        raise CannotRun(f"the mermaid helper failed ({type(ex).__name__})") from None
+    lines = result.stdout.splitlines()
+    sent = {(block.page, block.line) for block in blocks}
+    failures = [HELPER_LINE.fullmatch(line) for line in lines]
+    if (result.returncode not in (0, 1) or result.stderr.strip() or not all(failures)
+            or any((failure["page"], int(failure["line"])) not in sent for failure in failures)
+            or (result.returncode == 1) != bool(failures)):
+        raise CannotRun(f"the mermaid helper failed (exit {result.returncode})")
+    print(f"mermaid: {len(blocks) - len(failures)} parsed, {len(failures)} failed")
+    return [Finding(MERMAID, failure["page"], int(failure["line"])) for failure in failures]
 
 
 def compare(findings: list[Finding], baseline: dict[tuple[str, str], int], present: set[str]) -> int:

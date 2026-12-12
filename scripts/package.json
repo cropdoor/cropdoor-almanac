@@ -1,0 +1,10 @@
+{
+  "name": "cropdoor-almanac-checks",
+  "private": true,
+  "description": "The mermaid parse behind scripts/check-pages.py; install with npm ci --ignore-scripts --prefix scripts",
+  "type": "module",
+  "dependencies": {
+    "jsdom": "27.4.0",
+    "mermaid": "11.17.2"
+  }
+}
