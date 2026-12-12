@@ -250,14 +250,18 @@ def run(root: Path, helper: list[str] | None, base: str | None) -> int:
 def build(root: Path, site: Path) -> int:
     """Runs mkdocs build --strict and prints, for each warning, only "<doc file>: <kind>" (unresolved
     link, unknown anchor, omitted file or other), never mkdocs' text: its warnings quote link targets,
-    emails and hosts included. Exits with mkdocs' result."""
+    emails and hosts included. Exits with mkdocs' result. The child runs isolated only when this
+    process is, so the check for mkdocs here sees what the child sees; COLUMNS and LINES are removed
+    from its environment so its log never wraps."""
     if importlib.util.find_spec("mkdocs") is None:
         raise CannotRun("the build needs mkdocs: pip install -r requirements.txt")
+    isolation = ["-I"] if sys.flags.isolated else []
+    environment = {name: value for name, value in os.environ.items() if name not in ("COLUMNS", "LINES")}
     try:
         result = subprocess.run(
-            [sys.executable, "-I", "-m", "mkdocs", "build", "--strict", "--config-file", str(root / "mkdocs.yml"),
-             "--site-dir", str(site)], capture_output=True, encoding="utf-8", errors="replace", cwd=root,
-            timeout=600, check=False)
+            [sys.executable, *isolation, "-m", "mkdocs", "build", "--strict", "--config-file",
+             str(root / "mkdocs.yml"), "--site-dir", str(site)], capture_output=True, encoding="utf-8",
+            errors="replace", cwd=root, env=environment, timeout=600, check=False)
     except (OSError, subprocess.TimeoutExpired) as ex:
         raise CannotRun(f"mkdocs failed ({type(ex).__name__})") from None
     warnings = []
@@ -805,6 +809,7 @@ class Fixture:
     base_ref: str = ""
     edits: tuple[tuple[str, str], ...] = ()
     build: bool = False
+    environment: tuple[tuple[str, str], ...] = ()
 
     @property
     def file(self) -> str:
@@ -1099,6 +1104,10 @@ FIXTURES = [
             f"# K2\n\n{MARKER}\n", 1, output=("k2.md: omitted file", "index.md: unknown anchor"),
             files=(("mkdocs.yml", BUILD_SITE + "nav:\n  - index.md\n"),
                    ("docs/index.md", f"# Home\n\n[k2](k2.md#{MARKER})\n")), build=True),
+    Fixture("K4", "--build: a narrow COLUMNS does not wrap mkdocs' warnings past the parser",
+            f"# K4\n\n[mail](person@{MARKER}.invalid) and [env]({MARKER}-staging.invalid/x)\n", 1,
+            output=("k4.md: unresolved link", "build: mkdocs exit 1, 2 warning(s)"),
+            files=(("mkdocs.yml", BUILD_SITE),), build=True, environment=(("COLUMNS", "40"), ("LINES", "10"))),
     Fixture("K3", "--build: a clean build passes", f"# K3\n\nPlain {MARKER}\n",
             output=("build: mkdocs exit 0, 0 warning(s)",), files=(("mkdocs.yml", BUILD_SITE),), build=True),
     Fixture("G1", "--base: a line deleted inside a mermaid block counts for the block (a swap between two blocks)",
@@ -1145,8 +1154,14 @@ def run_fixture(fixture: Fixture) -> tuple[int, str]:
             fake.write_text(fixture.helper, encoding="utf-8")
             helper = [sys.executable, "-I", str(fake)]
         captured = io.StringIO()
-        with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
-            code = main(arguments, helper)
+        saved = {name: os.environ.get(name) for name, _ in fixture.environment}
+        os.environ.update(dict(fixture.environment))
+        try:
+            with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
+                code = main(arguments, helper)
+        finally:
+            for name, value in saved.items():
+                os.environ.pop(name) if value is None else os.environ.__setitem__(name, value)
         return code, captured.getvalue()
 
 
