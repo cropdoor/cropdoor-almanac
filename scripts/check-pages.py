@@ -352,13 +352,14 @@ def read_history(root: Path, base: str) -> History:
 
 def drift_growth(root: Path, base: str, name: str) -> list[str]:
     """The lines a drift list gained against the base, by number; comments (the totals line among
-    them) and a list the base did not have are not compared."""
+    them) and a list the base did not have are not compared. Lines are split as the backend's drift
+    script splits them (str.splitlines), so a carriage return cannot hide an entry inside a comment."""
     before = show_at(root, base, name)
     if before is None or not (root / name).is_file():
         return []
-    kept = {line.rstrip() for line in split_lines(before) if line.strip() and not line.startswith("#")}
+    kept = {line.rstrip() for line in before.splitlines() if line.strip() and not line.startswith("#")}
     return [f"drift list grew: {name} line {number}: a PR may only remove lines"
-            for number, line in enumerate(split_lines(read_text(root, name)), 1)
+            for number, line in enumerate(read_text(root, name).splitlines(), 1)
             if line.strip() and not line.startswith("#") and line.rstrip() not in kept]
 
 
@@ -1066,6 +1067,10 @@ FIXTURES = [
     Fixture("R2", "--base: a line added to the pending list fails", f"Plain {MARKER}\n", 1,
             output=("drift list grew: scripts/drift-pending.txt line 3",),
             files=(("scripts/drift-pending.txt", DRIFT_PENDING_TEXT + "api/two.md\tW9\n"),),
+            base=(("scripts/drift-pending.txt", DRIFT_PENDING_TEXT),)),
+    Fixture("R4", "--base: a pending entry hidden after a CR in a comment line fails", f"Plain {MARKER}\n", 1,
+            output=("drift list grew: scripts/drift-pending.txt line 4",),
+            files=(("scripts/drift-pending.txt", DRIFT_PENDING_TEXT + "# hidden\rapi/two.md\tW9\n"),),
             base=(("scripts/drift-pending.txt", DRIFT_PENDING_TEXT),)),
     Fixture("R3", "--base: a changed totals line and a removed line pass", f"Plain {MARKER}\n",
             output=("within baseline",),
