@@ -2,10 +2,12 @@
 #
 # - checks: the page check's self-check, then the page check with --base, so the baseline and the drift
 #   lists can only shrink and a finding on a changed line fails. On a pull request the base is the PR's
-#   base. On main it is the last commit deployed with success, so a bad push cannot be followed by an
-#   unrelated one that passes and deploys; with no such deployment, the push's previous commit; with
-#   neither, no base. npm installs and runs only in this job, with read access, so npm code never runs
-#   in the job that produces the Pages artifact.
+#   base. On main it is the last commit deployed with success that is in the clone, so a bad push cannot
+#   be followed by an unrelated one that passes and deploys; failing that, the push's previous commit
+#   if it is in the clone; failing that, no base, so a force-push never stops deploys for good. Only the
+#   step that chooses the base holds the run's token, and it runs before npm is installed; no step that
+#   runs Node has a token. npm installs and runs only in this job, with read access, and this job
+#   writes no pip cache, so nothing it touches is restored by the build.
 # - build: the strict build through check-pages.py --build, so no mkdocs warning text reaches the log.
 #   No Node. It uploads the Pages artifact on main only: a push, or a manual run.
 # - deploy: publishes after both, on main only: a push, or a manual run. It alone holds pages: write
@@ -40,12 +42,53 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Choose the base
+        id: base
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PULL_REQUEST_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          in_clone() {
+            [ -n "$1" ] && git cat-file -e "$1^{commit}" 2>/dev/null
+          }
+          last_deployed() {
+            local deployments id sha state
+            deployments="$(gh api "repos/$REPOSITORY/deployments?environment=github-pages&per_page=30" \
+              --jq '.[] | "\(.id) \(.sha)"')" || return 1
+            while read -r id sha; do
+              [ -n "$id" ] || continue
+              state="$(gh api "repos/$REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""')" || return 1
+              if [ "$state" = success ] && in_clone "$sha"; then
+                echo "$sha"
+                return 0
+              fi
+            done <<< "$deployments"
+          }
+          base=""
+          source="none"
+          if [ "$EVENT_NAME" = pull_request ]; then
+            base="$PULL_REQUEST_BASE"
+            source="the pull request's base"
+          else
+            base="$(last_deployed)"
+            if [ -n "$base" ]; then
+              source="the last successful deployment"
+            elif [ "$EVENT_NAME" = push ] && in_clone "$PUSH_BEFORE"; then
+              base="$PUSH_BEFORE"
+              source="the push's previous commit"
+            fi
+          fi
+          echo "base: ${base:-none} (${source})"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: pip
-          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
         run: pip install -r requirements.txt
@@ -64,38 +107,11 @@ jobs:
         run: python3 -I scripts/check-pages.py --self-check
 
       - name: Page check
-        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          PULL_REQUEST_BASE: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
+          BASE: ${{ steps.base.outputs.base }}
         run: |
-          last_deployed() {
-            local deployments id sha state
-            deployments="$(gh api "repos/$REPOSITORY/deployments?environment=github-pages&per_page=30" \
-              --jq '.[] | "\(.id) \(.sha)"')" || return 1
-            while read -r id sha; do
-              [ -n "$id" ] || continue
-              state="$(gh api "repos/$REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""')" || return 1
-              if [ "$state" = success ]; then
-                echo "$sha"
-                return 0
-              fi
-            done <<< "$deployments"
-          }
-          base=""
-          if [ "$EVENT_NAME" = pull_request ]; then
-            base="$PULL_REQUEST_BASE"
-          else
-            base="$(last_deployed)"
-            if [ -z "$base" ] && [ "$EVENT_NAME" = push ] && [ -n "${PUSH_BEFORE//0/}" ]; then
-              base="$PUSH_BEFORE"
-            fi
-          fi
-          if [ -n "$base" ]; then
-            python3 -I scripts/check-pages.py --base "$base"
+          if [ -n "$BASE" ]; then
+            python3 -I scripts/check-pages.py --base "$BASE"
           else
             python3 -I scripts/check-pages.py
           fi
