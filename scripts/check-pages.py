@@ -73,6 +73,16 @@ IPV6 = re.compile(
 GUID_SHAPE = re.compile(
     r"(?<![0-9A-Za-z])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
     r"(?![0-9A-Za-z])")
+BARE_HOST = re.compile(
+    r"(?<![\w.@%+-])(?P<host>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+|(?i:localhost))(?![\w-])")
+BARE_HOST_LABELS = frozenset(
+    ("com", "net", "org", "io", "dev", "app", "co", "cloud", "ai", "gh", "invalid", "local", "localhost"))
+JAVA_PACKAGE_ROOTS = frozenset(("com", "org", "net", "io"))
+TUNNEL_SUFFIXES = (
+    "ngrok-free.app", "ngrok-free.dev", "ngrok.app", "ngrok.dev", "ngrok.io",
+    "trycloudflare.com", "loca.lt")
+HOST_NAME = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+")
+SITE_URL = re.compile(r"^site_url:[ \t]*['\"]?(?P<url>[^'\"\s#]+)", re.MULTILINE)
 PHONE_SHAPE = re.compile(
     r"(?<![\w+])(?<!\d[ -])\+\d(?:[ -]?\d){9,14}(?![ -]?\d)(?!\w)"
     r"|(?<![\w.+-])(?<!\d[ -])0[2-5](?:[ -]?\d){8}(?![ -]?\d)(?!\w)")
@@ -212,13 +222,14 @@ def scan_values(page: str, number: int, line: str, context: Context) -> list[Fin
     """Classifies each span of a line once, by the most specific rule; a match consumes its characters.
 
     The order: a URL's scheme and host (its path stays for the later steps), an email, a bare IPv4
-    address, a bare IPv6 address, then a GUID and a phone on what remains.
+    address, a bare IPv6 address, a bare host, then a GUID and a phone on what remains.
     """
     steps = (
         (URL, lambda match: judge_url(match, line, context)),
         (EMAIL_SHAPE, judge_email),
         (IPV4, judge_ip),
         (IPV6, judge_ip),
+        (BARE_HOST, lambda match: judge_bare_host(match, line, context)),
         (GUID_SHAPE, lambda match: GUID),
         (PHONE_SHAPE, lambda match: PHONE),
     )
@@ -246,7 +257,7 @@ def judge_url(match: re.Match[str], line: str, context: Context) -> str:
         if host.startswith("["):
             return ENVIRONMENT
     path = URL_PATH.match(line, match.end())
-    return classify_host(host, path[0] if path else "", context)
+    return classify_host(host.rstrip("."), path[0] if path else "", context)
 
 
 def judge_email(match: re.Match[str]) -> str:
@@ -269,12 +280,49 @@ def ip_rule(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
     return LOOPBACK if address.is_loopback or address.is_unspecified else IP_ADDRESS
 
 
+def judge_bare_host(match: re.Match[str], line: str, context: Context) -> str | None:
+    """A dotted token is a host when its last label is on BARE_HOST_LABELS and it is no Java package.
+    A lone localhost is a host too (gap 2: the local webhook recipe's localhost:8080)."""
+    labels = match["host"].lower().split(".")
+    if labels[-1] not in BARE_HOST_LABELS or (labels[0] in JAVA_PACKAGE_ROOTS and len(labels) >= 3):
+        return None
+    path = URL_PATH.match(line, match.end())
+    return classify_host(".".join(labels), path[0] if path else "", context)
+
+
 def classify_host(host: str, path: str, context: Context) -> str:
-    return ""
+    """Loopback, then tunnel, then the almanac's own address, then the allowlist; anything else is
+    an environment host. An allowlist prefix matches only at a / boundary."""
+    if host == "localhost" or host.endswith((".localhost", ".local")):
+        return LOOPBACK
+    if any(host == suffix or host.endswith("." + suffix) for suffix in TUNNEL_SUFFIXES):
+        return TUNNEL
+    if host == context.own_host:
+        return ""
+    for allowed, prefix in context.allow:
+        if host == allowed and (not prefix or path == prefix or path.startswith(prefix + "/")):
+            return ""
+    return ENVIRONMENT
 
 
 def read_context(root: Path) -> Context:
-    return Context(own_host="")
+    """The almanac's own host, from mkdocs.yml's site_url, and the allowlist's entries."""
+    try:
+        site = SITE_URL.search((root / "mkdocs.yml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as ex:
+        raise CannotRun(f"mkdocs.yml: unreadable ({type(ex).__name__})") from None
+    own = URL.match(site["url"]) if site else None
+    if own is None:
+        raise CannotRun("mkdocs.yml: no site_url with a host")
+    allow = []
+    for number, fields in read_tab_file(root, ALLOWLIST):
+        host, slash, prefix = fields[0].partition("/")
+        if (len(fields) != 3 or not HOST_NAME.fullmatch(host.lower()) or not fields[1] or not fields[2]
+                or (slash and (not prefix or prefix.endswith("/") or "//" in prefix))):
+            raise CannotRun(f"{ALLOWLIST}:{number}: malformed line "
+                            "(host or host/path-prefix <tab> kind <tab> where it is linked)")
+        allow.append((host.lower(), "/" + prefix if slash else ""))
+    return Context(own_host=own["host"].lower().rstrip("."), allow=allow)
 
 
 def read_baseline(root: Path) -> dict[tuple[str, str], int]:
@@ -379,6 +427,8 @@ FIXTURES = [
             {"p7.md": "Server 192.0.2.10 ZQXMARK\n"}, 1, found(IP_ADDRESS, "p7.md")),
     Fixture("P8", "localhost in a URL",
             {"p8.md": "Open http://localhost:8080/ZQXMARK\n"}, 1, found(LOOPBACK, "p8.md")),
+    Fixture("P8b", "a bare localhost with a port, no scheme",
+            {"p8b.md": "POST to localhost:8080/ZQXMARK\n"}, 1, found(LOOPBACK, "p8b.md")),
     Fixture("P9", "a bare loopback IP",
             {"p9.md": "Bind 127.0.0.1 ZQXMARK\n"}, 1, found(LOOPBACK, "p9.md")),
     Fixture("P10", "a .local host",

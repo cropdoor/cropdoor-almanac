@@ -1,0 +1,9 @@
+# host or host/path-prefix <tab> kind <tab> where it is linked (W spec §4.3). The host rule is default-deny:
+# a host passes only if it is mkdocs.yml's site_url or listed here. A path prefix matches only at a / boundary.
+github.com/cropdoor	CropDoor repositories (a private one is labelled "private" on the page: a review rule)	mkdocs.yml l.7; operations/release-versioning.md l.7, l.151, l.159, l.162, l.166–171, l.185–186
+github.com/amannn/action-semantic-pull-request	release tooling	operations/release-versioning.md l.24
+semantic-release.org	release tooling	operations/release-versioning.md l.3
+mermaid.js.org	public documentation	contributing/index.md l.15
+api.paystack.co	third-party API host named as a configuration default	payments/gateway-and-webhooks.md l.208, l.279, l.349; payments/data-model-and-configuration.md l.407
+trigger.dev	third-party product in the industry comparison	notifications/how-a-message-gets-out.md l.58
+customer.io	third-party product in the industry comparison	notifications/how-a-message-gets-out.md l.59
