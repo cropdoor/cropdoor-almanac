@@ -188,7 +188,7 @@ The **self-heal** is lazy regeneration on first download (see [S3 storage](#s3-s
 
 **Brand fonts.** Three Outfit weights are embedded from `/fonts/` via `PdfRendererBuilder#useFont`: `Outfit-Regular.ttf` (400), `Outfit-Bold.ttf` (700), `Outfit-ExtraBold.ttf` (800).
 
-**QR code.** A zxing `QRCodeWriter` encodes a `240×240` PNG (margin 1), Base64-inlined as a `data:image/png;base64,...` URI. The receipt QR points at `${app.frontend.url}/receipts/<receiptId>` (default `https://cropdoor.com`); the credit-note QR at `.../credit-notes/<creditNoteId>`.
+**QR code.** A zxing `QRCodeWriter` encodes a `240×240` PNG (margin 1), Base64-inlined as a `data:image/png;base64,...` URI. The receipt QR points at `${app.frontend.url}/receipts/<receiptId>`; the credit-note QR at `.../credit-notes/<creditNoteId>`.
 
 **Rasterization.** `PdfRendererBuilder` with `useFastMode()` runs the HTML through openhtmltopdf into a `ByteArrayOutputStream`; an `IOException` becomes an `UncheckedIOException` (caught and swallowed by the best-effort post-commit caller). The templates are `templates/pdf/receipt.html` and `templates/pdf/credit-note.html` (A4, full-bleed brand band `#1B3B2E` / accent `#C4ED3B`).
 
