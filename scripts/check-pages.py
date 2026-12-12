@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import re
 import sys
 import tempfile
 from collections import Counter
@@ -48,6 +49,9 @@ ENVIRONMENT = "environment host"
 MERMAID = "mermaid does not parse"
 RULES = (LABELLED_FENCE, EMAIL, PHONE, GUID, IP_ADDRESS, LOOPBACK, TUNNEL, ENVIRONMENT, MERMAID)
 
+FENCE_OPEN = re.compile(r"^(?P<indent>[ \t]*)(?P<marks>`{3,}|~{3,})(?P<info>.*)$")
+FENCE_CLOSE = re.compile(r"^[ \t]*(?P<marks>`{3,}|~{3,})[ \t]*$")
+
 
 class CannotRun(Exception):
     """A reason to exit 2. Its message is composed here and never quotes page text."""
@@ -65,6 +69,16 @@ class MermaidBlock:
     page: str
     line: int
     body: str
+
+
+@dataclass
+class Fence:
+    mark: str
+    length: int
+    indent: int
+    line: int
+    info: str
+    body: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -128,7 +142,49 @@ def scan_file(page: str, path: Path, context: Context) -> tuple[list[Finding], l
 
 def scan_text(page: str, text: str, context: Context,
               position: dict[str, int]) -> tuple[list[Finding], list[MermaidBlock]]:
-    return [], []
+    """Tracks ``` and ~~~ fences at any indentation; every line, fenced or not, is scanned for values.
+
+    A fence closes on the same character, with at least as many marks and no info string. An
+    opening fence with any info string but "mermaid" is a labelled fence. Mermaid bodies are kept,
+    with the fence's indentation removed, for the parse.
+    """
+    findings: list[Finding] = []
+    blocks: list[MermaidBlock] = []
+    fence: Fence | None = None
+    for number, line in enumerate(text.splitlines(), 1):
+        position["line"] = number
+        if fence is None:
+            fence = open_fence(line, number)
+            if fence is not None and fence.info not in ("", "mermaid"):
+                findings.append(Finding(LABELLED_FENCE, page, number))
+        elif closes(fence, line):
+            if fence.info == "mermaid":
+                blocks.append(MermaidBlock(page, fence.line, "\n".join(fence.body)))
+            fence = None
+        else:
+            fence.body.append(line[min(fence.indent, len(line) - len(line.lstrip(" \t"))):])
+        findings.extend(scan_values(page, number, line, context))
+    if fence is not None and fence.info == "mermaid":
+        blocks.append(MermaidBlock(page, fence.line, "\n".join(fence.body)))
+    return findings, blocks
+
+
+def open_fence(line: str, number: int) -> Fence | None:
+    opening = FENCE_OPEN.match(line)
+    if opening is None or (opening["marks"][0] == "`" and "`" in opening["info"]):
+        return None
+    return Fence(opening["marks"][0], len(opening["marks"]), len(opening["indent"]), number,
+                 opening["info"].strip())
+
+
+def closes(fence: Fence, line: str) -> bool:
+    closing = FENCE_CLOSE.match(line)
+    return (closing is not None and closing["marks"][0] == fence.mark
+            and len(closing["marks"]) >= fence.length)
+
+
+def scan_values(page: str, number: int, line: str, context: Context) -> list[Finding]:
+    return []
 
 
 def read_context(root: Path) -> Context:
