@@ -1,0 +1,12 @@
+# rule <tab> page <tab> count <tab> removing part; a PR may only lower a count or remove a line (W spec §4.3)
+labelled fence	architecture/persistence.md	1	W7b
+labelled fence	architecture/request-lifecycle.md	1	W7b
+labelled fence	rbac/roles.md	1	W7a
+labelled fence	contributing/index.md	1	W7c
+labelled fence	README.md	1	W7c
+email shape	payments/resiliency-audit-and-ops.md	4	W4
+email shape	auth/login-and-the-phone-gate.md	2	W6
+loopback host	payments/data-model-and-configuration.md	1	W4
+loopback host	payments/resiliency-audit-and-ops.md	2	W4
+tunnel host	payments/resiliency-audit-and-ops.md	1	W4
+loopback host	README.md	1	W7c
