@@ -162,7 +162,7 @@ Custody is named. Cancellation cost tracks real cost. Platform eyes on produce b
 
 ## Questions for Operations and leadership
 
-The full list, in plain language, is on the [questions page](order-delivery-flow-v2-questions.md#questions-for-the-next-meeting). It is the deliverable; this page exists so engineering can see where each question came from.
+The full list, in plain language, is on the [questions page](order-delivery-flow-v2-questions.md#the-questions-as-they-were-asked). It is the deliverable; this page exists so engineering can see where each question came from.
 
 ## Principles carried into the rebuild
 

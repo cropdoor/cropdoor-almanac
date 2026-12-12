@@ -1,0 +1,39 @@
+# report <tab> page <tab> item. A PR may only remove lines; the totals line is the one line it may edit.
+# With --base, scripts/check-pages.py fails a line added against the base. See the almanac's contributing page.
+# totals	mappings=307	gates=248	authority=134	farm=43	buyer=41	own-org=28	super-admin=2	inline=37	codes=98	kinds=51	errorCodes=232
+permissions	rbac/permission-catalog.md	BUYER::BASKET::MANAGE
+permissions	rbac/permission-catalog.md	BUYER::DISPUTE::CREATE
+permissions	rbac/permission-catalog.md	BUYER::DISPUTE::RESPOND
+permissions	rbac/permission-catalog.md	BUYER::DISPUTE::VIEW
+permissions	rbac/permission-catalog.md	BUYER::ORG::UPDATE
+permissions	rbac/permission-catalog.md	FARM::DISPUTE::RESPOND
+permissions	rbac/permission-catalog.md	FARM::DISPUTE::VIEW
+permissions	rbac/permission-catalog.md	PLATFORM::CHARGEBACK::RESOLVE
+permissions	rbac/permission-catalog.md	PLATFORM::CHARGEBACK::VIEW
+permissions	rbac/permission-catalog.md	PLATFORM::COMMISSION::UPDATE
+permissions	rbac/permission-catalog.md	PLATFORM::COMMISSION::VIEW
+permissions	rbac/permission-catalog.md	PLATFORM::CROP::CREATE
+permissions	rbac/permission-catalog.md	PLATFORM::CROP::DELETE
+permissions	rbac/permission-catalog.md	PLATFORM::CROP::UPDATE
+permissions	rbac/permission-catalog.md	PLATFORM::CROP::VIEW
+permissions	rbac/permission-catalog.md	PLATFORM::DELIVERY::FULFILL
+permissions	rbac/permission-catalog.md	PLATFORM::DELIVERY::RESOLVE
+permissions	rbac/permission-catalog.md	PLATFORM::DELIVERY::UPDATE
+permissions	rbac/permission-catalog.md	PLATFORM::DRIVER::CREATE
+permissions	rbac/permission-catalog.md	PLATFORM::DRIVER::DELETE
+permissions	rbac/permission-catalog.md	PLATFORM::DRIVER::UPDATE
+permissions	rbac/permission-catalog.md	PLATFORM::DRIVER::VIEW
+permissions	rbac/permission-catalog.md	PLATFORM::ORDER::VIEW
+permissions	rbac/permission-catalog.md	PLATFORM::TAX::CREATE
+permissions	rbac/permission-catalog.md	PLATFORM::TAX::DELETE
+permissions	rbac/permission-catalog.md	PLATFORM::TAX::UPDATE
+permissions	rbac/permission-catalog.md	PLATFORM::TAX::VIEW
+permissions	rbac/permission-catalog.md	PLATFORM::VISIT::CREATE
+permissions	rbac/permission-catalog.md	PLATFORM::VISIT::VIEW
+permissions	rbac/permission-catalog.md	PLATFORM::ZONE::CREATE
+permissions	rbac/permission-catalog.md	PLATFORM::ZONE::DELETE
+permissions	rbac/permission-catalog.md	PLATFORM::ZONE::UPDATE
+permissions	rbac/permission-catalog.md	PLATFORM::ZONE::VIEW
+named-codes	rbac/permission-catalog.md	FARM::ORG::ARCHIVE
+routes	notifications/how-a-message-gets-out.md	GET /v1/webhooks/arkesel/sms/{pathSecret}
+surfaces	operations/index.md	actuator
