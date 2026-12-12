@@ -77,10 +77,10 @@ URL = re.compile(
     rf"(?::(?:\d+|{PLACEHOLDER}))?")
 URL_PATH = re.compile(r"/[^\s?#<>()\[\]`'\"]*")
 EMAIL_SHAPE = re.compile(
-    r"(?<![\w.%+-])[A-Za-z0-9._%+-]+@"
-    r"(?P<domain>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![\w-])")
+    r"(?<![A-Za-z0-9.%+-])[A-Za-z0-9._%+-]+@"
+    r"(?P<domain>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![A-Za-z0-9-])")
 EXAMPLE_DOMAINS = ("example.com", "example.org", "example.net")
-IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?!\w|\.\d)")
+IPV4 = re.compile(r"(?<![A-Za-z0-9.])\d{1,3}(?:\.\d{1,3}){3}(?![A-Za-z0-9]|\.\d)")
 IPV6_CANDIDATE = re.compile(r"(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
 GUID_SHAPE = re.compile(
     r"(?<![0-9A-Za-z])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
@@ -89,12 +89,13 @@ SECRET_SHAPE = re.compile(
     r"(?<![\w-])(?:[sp]k_(?:live|test)_[A-Za-z0-9]{20,}|gh[po]_[A-Za-z0-9]{20,}|github_pat_\w{20,}"
     r"|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----)(?![\w-])")
 PORT_HOST = re.compile(
-    r"(?<![\w.@%+:/{-])(?P<host>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):(?P<port>[1-9]\d{0,4})"
-    r"(?![\w:]|[.-]\d)")
+    r"(?<![A-Za-z0-9_.%+:/{-])(?P<host>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*):(?P<port>[1-9]\d{0,4})"
+    r"(?![A-Za-z0-9:]|[.-]\d)")
 FILE_EXTENSIONS = frozenset(
     ("java", "kt", "py", "sh", "js", "mjs", "ts", "md", "yml", "yaml", "json", "xml", "sql",
      "properties", "txt", "html", "css"))
-BARE_HOST = re.compile(r"(?<![\w.@%+-])(?P<host>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)(?![\w-])")
+HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?"
+BARE_HOST = re.compile(rf"(?<![A-Za-z0-9.@%+-])(?P<host>{HOST_LABEL}(?:\.{HOST_LABEL})+)(?![A-Za-z0-9-])")
 BARE_HOST_LABELS = frozenset(
     ("com", "net", "org", "io", "dev", "app", "co", "cloud", "ai", "gh", "invalid", "local", "localhost",
      "internal", "lan", "corp", "arpa"))
@@ -120,8 +121,11 @@ SKIPPED_FILES = {
 HUNK = re.compile(r"@@ -\d+(?:,\d+)? \+(?P<start>\d+)(?:,(?P<count>\d+))? @@")
 GIT_REF = re.compile(r"[\w./^~@{}-]+")
 SITE_URL = re.compile(r"^site_url:[ \t]*['\"]?(?P<url>[^'\"\s#]+)", re.MULTILINE)
-PHONE_RUN = re.compile(r"(?<![\w.+/(-])[+(]?\d[\d .()/-]*\d")
-PHONE_LEADS = re.compile(r"\(?(?P<lead>\+|00|0[2-5])")
+PHONE_DIGIT = r"[ .()/-]*\d"
+PHONE_SHAPE = re.compile(
+    rf"(?<![A-Za-z0-9+])\+\d(?:{PHONE_DIGIT}){{9,14}}(?!\d)"
+    rf"|(?<![A-Za-z0-9.+-])(?:00\d(?:{PHONE_DIGIT}){{9,14}}|233(?:{PHONE_DIGIT}){{9}}"
+    rf"|\(?0[2-5](?:{PHONE_DIGIT}){{8}})(?!\d)")
 
 
 class CannotRun(Exception):
@@ -421,7 +425,7 @@ def scan_values(page: str, number: int, line: str, context: Context) -> list[Fin
         (PORT_HOST, lambda match: judge_port_host(match, line, context)),
         (BARE_HOST, lambda match: judge_bare_host(match, line, context)),
         (GUID_SHAPE, lambda match: (GUID,)),
-        (PHONE_RUN, judge_phone),
+        (PHONE_SHAPE, lambda match: (PHONE,)),
     )
     work = line
     findings = []
@@ -486,20 +490,11 @@ def judge_bare_host(match: re.Match[str], line: str, context: Context) -> tuple[
     return classify_host(".".join(labels), line, match.end(), context)
 
 
-def judge_phone(match: re.Match[str]) -> tuple[str, ...] | None:
-    """A run of digits joined by spaces, dots, hyphens, brackets or slashes is a phone when it leads
-    with +, 00 or 0[2-5] and holds 10 to 15 digits (after the 00)."""
-    lead = PHONE_LEADS.match(match[0])
-    if lead is None:
-        return None
-    digits = len(re.sub(r"\D", "", match[0])) - (2 if lead["lead"] == "00" else 0)
-    return (PHONE,) if 10 <= digits <= 15 else None
-
-
 def classify_host(host: str, line: str, end: int, context: Context) -> tuple[str, ...]:
     """Loopback or private, then tunnel, then the almanac's own address, then the reserved example
     domains, then the allowlist; anything else is an environment host. An allowlist prefix matches
-    the path after the host only at a / boundary."""
+    the path after the host only at a / boundary, and never a path with a . or .. segment (%2e
+    decoded), which could climb out of it."""
     if host == "localhost" or host.endswith(PRIVATE_SUFFIXES):
         return (LOOPBACK,)
     if within(host, TUNNEL_SUFFIXES):
@@ -508,6 +503,8 @@ def classify_host(host: str, line: str, end: int, context: Context) -> tuple[str
         return ()
     path_match = URL_PATH.match(line, end)
     path = path_match[0] if path_match else ""
+    if any(segment in (".", "..") for segment in re.sub("%2e", ".", path, flags=re.IGNORECASE).split("/")):
+        path = ""
     for allowed, prefix in context.allow:
         if host == allowed and (not prefix or path == prefix or path.startswith(prefix + "/")):
             context.used.add((allowed, prefix))
@@ -727,6 +724,11 @@ FIXTURES = [
             f"See https://{MARKER}.invalid/page\n", 1, ((ENVIRONMENT, 1),)),
     Fixture("P13", "a look-alike organisation on the allowlisted code host (the / boundary)",
             f"See https://git.fixture.invalid/acme{MARKER}/repo\n", 1, ((ENVIRONMENT, 1),)),
+    Fixture("P13b", "a .. segment under the allowlisted prefix",
+            f"See https://git.fixture.invalid/acme/../{MARKER}\n", 1, ((ENVIRONMENT, 1),)),
+    Fixture("P13c", "an encoded .. segment under the allowlisted prefix",
+            f"See https://git.fixture.invalid/acme/%2e%2e/{MARKER}\nSee https://git.fixture.invalid/acme/%2E%2E/{MARKER}\n",
+            1, ((ENVIRONMENT, 1), (ENVIRONMENT, 2))),
     Fixture("P14", "a flowchart with an unclosed bracket",
             f"```mermaid\nflowchart TD\n  A[{MARKER} --> B\n```\n", 1, ((MERMAID, 1),)),
     Fixture("P14b", "an unknown diagram type, with the marker in the block",
@@ -832,6 +834,30 @@ FIXTURES = [
     Fixture("N17", "a host under a reserved example domain", f"See https://api.example.com/{MARKER}\n"),
     Fixture("N18", "a property placeholder with a default port", f"Port ${{SERVER_PORT:8080}} ({MARKER})\n"),
     Fixture("N19", "a file and line reference", f"See Order.java:120 ({MARKER})\n"),
+    Fixture("U1", "an IPv4 address inside _ and __", f"_192.0.2.12_ {MARKER}\n__192.0.2.13__ {MARKER}\n",
+            1, ((IP_ADDRESS, 1), (IP_ADDRESS, 2))),
+    Fixture("U2", "an email inside _ and __", f"_{MARKER}@zqx-mail.invalid_\n__{MARKER}@zqx-mail.invalid__\n",
+            1, ((EMAIL, 1), (EMAIL, 2))),
+    Fixture("U3", "a host with a port inside _ and __", f"_{MARKER}-db:5432_\n__{MARKER}-db:5432__\n",
+            1, ((ENVIRONMENT, 1), (ENVIRONMENT, 2))),
+    Fixture("U4", "a bare host inside _ and __", f"_{MARKER}.cloudapp.invalid_\n__{MARKER}.cloudapp.invalid__\n",
+            1, ((ENVIRONMENT, 1), (ENVIRONMENT, 2))),
+    Fixture("U5", "a phone inside _ and __", f"_022 222 2222_ {MARKER}\n__022 222 2222__ {MARKER}\n",
+            1, ((PHONE, 1), (PHONE, 2))),
+    Fixture("H1", "two phones joined by a slash", f"Call 022 222 2222 / 033 333 3333 ({MARKER}).\n",
+            1, ((PHONE, 1), (PHONE, 1))),
+    Fixture("H2", "a phone after a list number", f"1. 022 222 2222 ({MARKER})\n", 1, ((PHONE, 1),)),
+    Fixture("H3", "a phone after a date", f"12/12/2026 022 222 2222 ({MARKER})\n", 1, ((PHONE, 1),)),
+    Fixture("H4", "a phone before a year", f"Call 022 222 2222 2026 ({MARKER})\n", 1, ((PHONE, 1),)),
+    Fixture("H5", "an E.164 phone in brackets", f"Call (+233 22 222 2222) ({MARKER})\n", 1, ((PHONE, 1),)),
+    Fixture("H6", "an E.164 phone after Tel.", f"Tel.+233222222222 ({MARKER})\n", 1, ((PHONE, 1),)),
+    Fixture("H7", "a 233 phone without the +", f"Call 233 22 222 2222 ({MARKER})\n", 1, ((PHONE, 1),)),
+    Fixture("H8", "a phone after a slash", f"Chat on wa.me/233222222222 ({MARKER})\n", 1, ((PHONE, 1),)),
+    Fixture("H9", "a user, a host and a port, with a domain", f"deploy@zqx-db.invalid:5432 ({MARKER})\n",
+            1, ((EMAIL, 1),)),
+    Fixture("H10", "a user, a host and a port, without a domain", f"deploy@zqx-db:5432 ({MARKER})\n",
+            1, ((ENVIRONMENT, 1),)),
+    Fixture("H11", "a bare host and port", f"zqx-db:5432 ({MARKER})\n", 1, ((ENVIRONMENT, 1),)),
     Fixture("B1", "a baseline line whose page has no finding left fails", f"Plain {MARKER}\n", 1,
             output=("fixed: remove: labelled fence, b1.md",), baseline=("labelled fence\tb1.md\t1\tW0",)),
     Fixture("B2", "--base: a count raised above the base's fails", TWO_FENCES, 1,
