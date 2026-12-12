@@ -4,7 +4,7 @@ How to write or update an almanac page.
 
 Committing to `cropdoor-backend` or `granary` rather than the almanac? The PR-title rules and what each commit type does to the version are in [Release versioning & commit conventions](../operations/release-versioning.md).
 
-The almanac is markdown. Add a file under `docs/<section>/`, link it from the section's `index.md` (and from `mkdocs.yml` `nav` if it's a top-level entry), then `mkdocs serve` locally and check the rendered output before opening a PR.
+The almanac is markdown. Add a file under `docs/<section>/`, link it from the section's `index.md` (and from `mkdocs.yml` `nav` if it's a top-level entry), then `mkdocs serve` locally and check the rendered output before opening a PR, and run the local checks: `npm ci --prefix scripts`, `python3 scripts/check-pages.py --self-check`, `python3 scripts/check-pages.py` and `mkdocs build --strict`.
 
 ## Conventions
 
@@ -14,6 +14,7 @@ The almanac is markdown. Add a file under `docs/<section>/`, link it from the se
 - **Mark current-vs-planned.** When a section describes a roadmap surface (e.g. in-app disputes, drivers/delivery, reviews), say so explicitly — readers should never have to guess whether what's documented is shipped.
 - **Use Mermaid for state and sequence.** Order lifecycle, member lifecycle, auth flows — all candidates for diagrams. See [Mermaid docs](https://mermaid.js.org/) for syntax.
 - **Admonitions for emphasis.** Material supports `note`, `warning`, `info`, `tip`, `example`. Use sparingly — every page tagged "warning" makes none of them warnings.
+- **No code fences other than mermaid.** The almanac is public. A fenced block is either mermaid, or a block with no language label, used only for pseudocode, a formula or a key pattern. A page never holds a value: a credential, a login, a phone, an email outside the reserved example domains, a GUID, an IP address or an environment host. Environments are named by role, and a link to a private CropDoor repository says "private". `scripts/check-pages.py` checks the fences and the shapes it can see (emails, phones, GUIDs, IP addresses and hosts), and the strict build checks the links; credentials, logins and the "private" label are checked in review.
 
 ## Architecture Decision Record (ADR) template
 
@@ -54,7 +55,7 @@ What did we decide? State it as a directive, not a discussion.
 
 ## Style notes
 
-- American English (default for the project).
+- British English, in every doc (the CTO, 11 Dec 2026).
 - Backticks for `code`, `paths`, and `Permission codes`.
 - Sentence case in headings (not Title Case).
 - Avoid emoji unless illustrating a UI element.
