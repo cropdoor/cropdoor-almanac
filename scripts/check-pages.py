@@ -134,15 +134,18 @@ class CannotRun(Exception):
 
 @dataclass(frozen=True, order=True)
 class Finding:
+    """A rule broken on a page, from line to last (a fence's span; 0 when it is one line)."""
     page: str
     line: int
     rule: str
+    last: int = 0
 
 
 @dataclass(frozen=True)
 class MermaidBlock:
     page: str
     line: int
+    last: int
     body: str
 
 
@@ -166,11 +169,13 @@ class Context:
 @dataclass
 class History:
     """What the base says: its baseline (None when it has none), its allowlist entries, the lines this
-    change adds or edits by page, and the pages it renames (new page to old page)."""
+    change adds or edits by page, the pages it renames (new page to old page), and the pages not yet
+    added to git, every line of which is new."""
     baseline: dict[tuple[str, str], int] | None
     allow: set[tuple[str, str]]
     changed: dict[str, set[int]]
     renamed: dict[str, str]
+    untracked: set[str]
 
 
 def main(argv: list[str] | None = None, helper: list[str] | None = None) -> int:
@@ -249,7 +254,8 @@ def git(root: Path, *arguments: str) -> subprocess.CompletedProcess[bytes]:
 
 
 def read_history(root: Path, base: str) -> History:
-    """Reads the base's baseline and allowlist, and the lines and renames of base...HEAD."""
+    """Reads the base's baseline and allowlist, and the changed lines and renames between the merge
+    base and the working tree, so a local run counts edits not yet committed."""
     if base.startswith("-") or not GIT_REF.fullmatch(base) or git(
             root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}").returncode != 0:
         raise CannotRun("--base: the ref names no commit in this checkout")
@@ -261,13 +267,19 @@ def read_history(root: Path, base: str) -> History:
     else:
         baseline = parse_baseline(tab_lines(baseline_text), f"base:{BASELINE}")
     allow = set(parse_allow(tab_lines(allow_text), f"base:{ALLOWLIST}")) if allow_text is not None else set()
+    merge_base = git(root, "merge-base", base, "HEAD")
+    if merge_base.returncode != 0:
+        raise CannotRun("--base: the ref shares no history with HEAD")
+    point = merge_base.stdout.decode("ascii").strip()
     diff = git(root, "diff", "--unified=0", "--no-color", "--no-ext-diff", "-M",
-               "--src-prefix=a/", "--dst-prefix=b/", f"{base}...HEAD")
-    names = git(root, "diff", "--name-status", "-z", "-M", f"{base}...HEAD")
-    if diff.returncode != 0 or names.returncode != 0:
-        raise CannotRun("--base: git cannot diff the base with HEAD")
+               "--src-prefix=a/", "--dst-prefix=b/", point)
+    names = git(root, "diff", "--name-status", "-z", "-M", point)
+    untracked = git(root, "ls-files", "-z", "--others", "--exclude-standard")
+    if diff.returncode != 0 or names.returncode != 0 or untracked.returncode != 0:
+        raise CannotRun("--base: git cannot diff the base with the working tree")
     return History(baseline, allow, changed_lines(diff.stdout.decode("utf-8", "replace")),
-                   renames(names.stdout.decode("utf-8", "replace")))
+                   renames(names.stdout.decode("utf-8", "replace")),
+                   {page_name(path) for path in untracked.stdout.decode("utf-8", "replace").split("\0") if path})
 
 
 def renames(name_status: str) -> dict[str, str]:
@@ -301,12 +313,12 @@ def changed_lines(diff: str) -> dict[str, set[int]]:
     changed: dict[str, set[int]] = {}
     path = None
     in_header = False
-    for line in diff.splitlines():
+    for line in split_lines(diff):
         if line.startswith("diff --git "):
             path, in_header = None, True
             continue
         if in_header and line.startswith("+++ "):
-            target = line[4:]
+            target = line[4:].removesuffix("\t")
             if target.startswith('"'):
                 raise CannotRun("--base: the diff quotes a file name; rename the file")
             path = None if target == "/dev/null" else page_name(target.removeprefix("b/"))
@@ -340,10 +352,20 @@ def file_kind(path: str) -> str | None:
 
 
 def read_text(root: Path, name: str) -> str:
+    """The file as it is, line endings untouched, so its lines can be numbered as git numbers them."""
     try:
-        return (root / name).read_text(encoding="utf-8")
+        with open(root / name, encoding="utf-8", newline="") as handle:
+            return handle.read()
     except (OSError, UnicodeDecodeError) as ex:
         raise CannotRun(f"{name}: unreadable ({type(ex).__name__})") from None
+
+
+def split_lines(text: str) -> list[str]:
+    """Splits as git counts lines: on a newline only, each line without a trailing carriage return."""
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
 
 
 def scan_text(page: str, text: str, context: Context,
@@ -353,7 +375,8 @@ def scan_text(page: str, text: str, context: Context,
     findings: list[Finding] = []
     blocks: list[MermaidBlock] = []
     fence: Fence | None = None
-    for number, line in enumerate(text.splitlines(), 1):
+    lines = split_lines(text)
+    for number, line in enumerate(lines, 1):
         try:
             if markdown:
                 fence = track_fence(page, number, line, fence, findings, blocks)
@@ -363,7 +386,9 @@ def scan_text(page: str, text: str, context: Context,
         except Exception as ex:
             raise CannotRun(f"{page}:{number}: {type(ex).__name__} while scanning") from None
     if fence is not None:
-        findings.append(Finding(page, fence.line, UNCLOSED_FENCE))
+        if fence.info not in ("", "mermaid"):
+            findings.append(Finding(page, fence.line, LABELLED_FENCE, len(lines)))
+        findings.append(Finding(page, fence.line, UNCLOSED_FENCE, len(lines)))
     return findings, blocks
 
 
@@ -372,9 +397,10 @@ def track_fence(page: str, number: int, line: str, fence: Fence | None,
     """Tracks ``` and ~~~ fences at any indentation, inside blockquotes too, as superfences does.
 
     A fence closes on the same character, with at least as many marks and no info string. An
-    opening fence with any info string but "mermaid" is a labelled fence. A closed mermaid block is
-    kept, with the fence's indentation removed, for the parse. Outside a fence, any other line with
-    three or more backticks or tildes stops the run rather than be guessed at.
+    opening fence with any info string but "mermaid" is a labelled fence, found when it closes so the
+    finding spans the whole fence. A closed mermaid block is kept, with the fence's indentation
+    removed, for the parse. Outside a fence, any other line with three or more backticks or tildes
+    stops the run rather than be guessed at.
     """
     content = BLOCKQUOTE.sub("", line, count=1)
     if fence is None:
@@ -383,12 +409,12 @@ def track_fence(page: str, number: int, line: str, fence: Fence | None,
             if FENCE_RUN.search(content):
                 raise CannotRun(f"{page}:{number}: three or more backticks or tildes outside a fence line")
             return None
-        if opened.info not in ("", "mermaid"):
-            findings.append(Finding(page, number, LABELLED_FENCE))
         return opened
     if closes(fence, content):
         if fence.info == "mermaid":
-            blocks.append(MermaidBlock(page, fence.line, "\n".join(fence.body)))
+            blocks.append(MermaidBlock(page, fence.line, number, "\n".join(fence.body)))
+        elif fence.info:
+            findings.append(Finding(page, fence.line, LABELLED_FENCE, number))
         return None
     fence.body.append(content[min(fence.indent, len(content) - len(content.lstrip(" \t"))):])
     return fence
@@ -563,7 +589,7 @@ def read_tab_file(root: Path, name: str) -> list[tuple[int, list[str]]]:
 def tab_lines(text: str) -> list[tuple[int, list[str]]]:
     """Each line's number and tab-separated fields; '#' starts a comment."""
     return [(number, [field.strip() for field in line.split("\t")])
-            for number, line in enumerate(text.splitlines(), 1)
+            for number, line in enumerate(split_lines(text), 1)
             if line.strip() and not line.lstrip().startswith("#")]
 
 
@@ -590,14 +616,15 @@ def parse_mermaid(blocks: list[MermaidBlock], helper: list[str] | None) -> list[
                                     errors="replace", timeout=600, check=False)
         except (OSError, subprocess.TimeoutExpired) as ex:
             raise CannotRun(f"the mermaid helper failed ({type(ex).__name__})") from None
-        failures = [HELPER_LINE.fullmatch(line) for line in result.stdout.splitlines()]
-        sent = {(block.page, block.line) for block in blocks}
+        failures = [HELPER_LINE.fullmatch(line) for line in split_lines(result.stdout)]
+        sent = {(block.page, block.line): block.last for block in blocks}
         if (result.returncode not in (0, 1) or result.stderr.strip() or not all(failures)
                 or any((failure["page"], int(failure["line"])) not in sent for failure in failures)
                 or (result.returncode == 1) != bool(failures)):
             raise CannotRun(f"the mermaid helper failed (exit {result.returncode})")
     print(f"mermaid: {len(blocks) - len(failures)} parsed, {len(failures)} failed")
-    return [Finding(failure["page"], int(failure["line"]), MERMAID) for failure in failures]
+    return [Finding(failure["page"], int(failure["line"]), MERMAID, sent[(failure["page"], int(failure["line"]))])
+            for failure in failures]
 
 
 def compare(findings: list[Finding], baseline: dict[tuple[str, str], int], present: set[str],
@@ -607,8 +634,7 @@ def compare(findings: list[Finding], baseline: dict[tuple[str, str], int], prese
     a baseline that grew against it."""
     counts = Counter((finding.page, finding.rule) for finding in findings)
     beyond = {key for key, count in counts.items() if count > baseline.get(key, 0)}
-    changed = {finding for finding in findings
-               if history is not None and finding.line in history.changed.get(finding.page, set())}
+    changed = {finding for finding in findings if history is not None and on_changed_line(finding, history)}
     for finding in sorted(findings):
         if (finding.page, finding.rule) in beyond or finding in changed:
             print(f"{finding.page}:{finding.line}: {finding.rule}")
@@ -635,6 +661,12 @@ def compare(findings: list[Finding], baseline: dict[tuple[str, str], int], prese
         return 1
     print("within baseline")
     return 0
+
+
+def on_changed_line(finding: Finding, history: History) -> bool:
+    lines = history.changed.get(finding.page, set())
+    return finding.page in history.untracked or any(
+        number in lines for number in range(finding.line, max(finding.line, finding.last) + 1))
 
 
 def growth(baseline: dict[tuple[str, str], int], history: History) -> list[str]:
@@ -664,13 +696,15 @@ def growth(baseline: dict[tuple[str, str], int], history: History) -> list[str]:
 @dataclass(frozen=True)
 class Fixture:
     """One self-check case: a file (docs/<name>.md unless path says otherwise) holding text, the exit
-    and findings it must give, and optional output it must contain, baseline lines, extra files, a
-    fake mermaid helper's Python source, and whether the file is left out of git's index."""
+    and findings it must give ((rule, line), or (rule, line, page) for another page), and optional
+    output it must contain, baseline lines, extra files, a fake mermaid helper's Python source,
+    whether the file is left out of git's index, a base commit's files (None leaves one out), and
+    edits written to the working tree after the commits."""
     name: str
     title: str
     text: str
     exit_code: int = 0
-    findings: tuple[tuple[str, int], ...] = ()
+    findings: tuple[tuple, ...] = ()
     output: tuple[str, ...] = ()
     baseline: tuple[str, ...] = ()
     helper: str = ""
@@ -679,6 +713,7 @@ class Fixture:
     staged: bool = True
     base: tuple[tuple[str, str | None], ...] | None = None
     base_ref: str = ""
+    edits: tuple[tuple[str, str], ...] = ()
 
     @property
     def file(self) -> str:
@@ -892,6 +927,44 @@ FIXTURES = [
             output=("base: no scripts/page-check-baseline.txt at the base; the growth check is skipped",
                     "on a changed line: IP address, b9.md:2"),
             base=(("docs/b9.md", f"Plain {MARKER}\n"), (BASELINE, None))),
+    Fixture("L1", "lines are numbered as git numbers them (a lone CR and U+2028 stay inside a line)",
+            f"Intro\r{MARKER}\u2028more\nServer 192.0.2.14 {MARKER}\n", 1, ((IP_ADDRESS, 2),)),
+    Fixture("L2", "--base: a changed line after a form feed is found on git's line", 
+            f"Intro\x0cmore {MARKER}\nServer gone\nServer 198.51.100.22\n", 1, ((IP_ADDRESS, 3),),
+            output=("on a changed line: IP address, l2.md:3",), baseline=("IP address\tl2.md\t1\tW0",),
+            base=(("docs/l2.md", f"Intro\x0cmore {MARKER}\nServer 192.0.2.17\n"),
+                  (BASELINE, FIXTURE_BASELINE + "IP address\tl2.md\t1\tW0\n"))),
+    Fixture("F1", "--base: a changed line inside a labelled fence counts for the fence",
+            f"```python\nprint('{MARKER}', 2)\n```\n", 1, ((LABELLED_FENCE, 1),),
+            output=("on a changed line: labelled fence, f1.md:1",), baseline=("labelled fence\tf1.md\t1\tW0",),
+            base=(("docs/f1.md", FENCED_PYTHON), (BASELINE, FIXTURE_BASELINE + "labelled fence\tf1.md\t1\tW0\n"))),
+    Fixture("F2", "--base: a changed line inside a mermaid block that does not parse counts for the block",
+            f"```mermaid\nflowchart TD\n  A[{MARKER} --> C\n```\n", 1, ((MERMAID, 1),),
+            output=("on a changed line: mermaid does not parse, f2.md:1",),
+            baseline=("mermaid does not parse\tf2.md\t1\tW0",),
+            base=(("docs/f2.md", f"```mermaid\nflowchart TD\n  A[{MARKER} --> B\n```\n"),
+                  (BASELINE, FIXTURE_BASELINE + "mermaid does not parse\tf2.md\t1\tW0\n"))),
+    Fixture("F3", "--base: a line added inside an unclosed fence counts for it",
+            f"Text\n\n```\n{MARKER} never closed\nmore\n", 1, ((UNCLOSED_FENCE, 3),),
+            output=("on a changed line: unclosed fence, f3.md:3",), baseline=("unclosed fence\tf3.md\t1\tW0",),
+            base=(("docs/f3.md", f"Text\n\n```\n{MARKER} never closed\n"),
+                  (BASELINE, FIXTURE_BASELINE + "unclosed fence\tf3.md\t1\tW0\n"))),
+    Fixture("F4", "--base: a changed line on a page whose name has a space",
+            f"Server gone {MARKER}\nText 198.51.100.23\n", 1, ((IP_ADDRESS, 2),), path="docs/f4 page.md",
+            output=("on a changed line: IP address, f4 page.md:2",), baseline=("IP address\tf4 page.md\t1\tW0",),
+            base=(("docs/f4 page.md", f"Server 192.0.2.18 {MARKER}\nText\n"),
+                  (BASELINE, FIXTURE_BASELINE + "IP address\tf4 page.md\t1\tW0\n"))),
+    Fixture("F5", "--base: an edit not yet committed counts as changed",
+            f"Server 192.0.2.19 {MARKER}\nText\n", 1, ((IP_ADDRESS, 2),),
+            output=("on a changed line: IP address, f5.md:2",), baseline=("IP address\tf5.md\t1\tW0",),
+            base=(("docs/f5.md", f"Server 192.0.2.19 {MARKER}\nText\n"),
+                  (BASELINE, FIXTURE_BASELINE + "IP address\tf5.md\t1\tW0\n")),
+            edits=(("docs/f5.md", f"Server gone {MARKER}\nText 198.51.100.24\n"),)),
+    Fixture("F6", "--base: every line of a page not yet added to git counts as changed",
+            f"Anchor {MARKER}\n", 1, ((IP_ADDRESS, 1, "f6.md"),), path="docs/f6-anchor.md",
+            output=("on a changed line: IP address, f6.md:1",), baseline=("IP address\tf6.md\t1\tW0",),
+            base=((BASELINE, FIXTURE_BASELINE + "IP address\tf6.md\t1\tW0\n"),),
+            edits=(("docs/f6.md", f"Server 192.0.2.20 {MARKER}\n"),)),
 ]
 
 
@@ -913,9 +986,11 @@ def run_fixture(fixture: Fixture) -> tuple[int, str]:
         write_files(root, {**defaults, fixture.file: fixture.text, **dict(fixture.files)})
         fixture_git(root, "add", "-A")
         if fixture.base is not None:
-            fixture_git(root, "commit", "-q", "-m", "head")
+            fixture_git(root, "commit", "-q", "--allow-empty", "-m", "head")
         if not fixture.staged:
             fixture_git(root, "rm", "-q", "--cached", "--", fixture.file)
+        for path, text in fixture.edits:
+            (root / path).write_text(text, encoding="utf-8")
         helper = None
         if fixture.helper:
             fake = Path(directory) / "fake-helper.py"
@@ -954,7 +1029,7 @@ def reported_findings(output: str) -> list[tuple[str, int, str]]:
 
 
 def check_fixture(fixture: Fixture, code: int, output: str) -> list[str]:
-    expected = sorted((fixture.page, line, rule) for rule, line in fixture.findings)
+    expected = sorted((item[2] if len(item) > 2 else fixture.page, item[1], item[0]) for item in fixture.findings)
     problems = []
     if code != fixture.exit_code:
         problems.append(f"exit {code}, expected {fixture.exit_code}")
