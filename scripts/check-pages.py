@@ -377,7 +377,7 @@ def parse_mermaid(blocks: list[MermaidBlock], helper: list[str] | None) -> list[
     request = json.dumps([{"page": block.page, "line": block.line, "body": block.body} for block in blocks])
     try:
         result = subprocess.run(helper, input=request, capture_output=True, text=True,
-                                encoding="utf-8", timeout=600, check=False)
+                                encoding="utf-8", errors="replace", timeout=600, check=False)
     except (OSError, subprocess.TimeoutExpired) as ex:
         raise CannotRun(f"the mermaid helper failed ({type(ex).__name__})") from None
     lines = result.stdout.splitlines()
@@ -433,6 +433,8 @@ FIXTURE_BASELINE = "# rule <tab> page <tab> count <tab> removing part\n"
 FAKE_HELPER = (
     "import sys\n"
     "sys.stdin.read()\n"
+    "sys.stdout.buffer.write(b'\\xff not utf-8\\n')\n"
+    "sys.stdout.flush()\n"
     "print('" + MARKER + " leaked block text')\n"
     "print('" + MARKER + " leaked block text', file=sys.stderr)\n"
     "sys.exit(1)\n")
