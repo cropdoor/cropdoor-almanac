@@ -1,13 +1,16 @@
 # One workflow for pull requests, pushes to main and manual runs.
 #
-# - checks: the page check's self-check, then the page check itself, with --base (the PR's base, or
-#   the push's previous commit) so the baseline can only shrink and a finding on a changed line
-#   fails; and the mermaid parse. npm installs and runs only in this job, with read access, so npm
-#   code never runs in the job that produces the Pages artifact.
-# - build: the strict build, without Node. It uploads the Pages artifact on a push to main only.
-# - deploy: publishes after both, on a push to main. It alone holds pages: write and id-token: write.
-#   The github-pages environment's main-only branch policy is the real deploy guard; this job's if
-#   only makes a run off main skip instead of going red.
+# - checks: the page check's self-check, then the page check with --base, so the baseline and the drift
+#   lists can only shrink and a finding on a changed line fails. On a pull request the base is the PR's
+#   base. On main it is the last commit deployed with success, so a bad push cannot be followed by an
+#   unrelated one that passes and deploys; with no such deployment, the push's previous commit; with
+#   neither, no base. npm installs and runs only in this job, with read access, so npm code never runs
+#   in the job that produces the Pages artifact.
+# - build: the strict build through check-pages.py --build, so no mkdocs warning text reaches the log.
+#   No Node. It uploads the Pages artifact on main only: a push, or a manual run.
+# - deploy: publishes after both, on main only: a push, or a manual run. It alone holds pages: write
+#   and id-token: write. The github-pages environment's main-only branch policy is the real deploy
+#   guard; this job's if only makes a run off main skip instead of going red.
 name: Almanac checks and deploy
 
 on:
@@ -27,6 +30,9 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      deployments: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -38,6 +44,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -53,16 +64,35 @@ jobs:
         run: python3 -I scripts/check-pages.py --self-check
 
       - name: Page check
+        shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           PULL_REQUEST_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
+          last_deployed() {
+            local deployments id sha state
+            deployments="$(gh api "repos/$REPOSITORY/deployments?environment=github-pages&per_page=30" \
+              --jq '.[] | "\(.id) \(.sha)"')" || return 1
+            while read -r id sha; do
+              [ -n "$id" ] || continue
+              state="$(gh api "repos/$REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""')" || return 1
+              if [ "$state" = success ]; then
+                echo "$sha"
+                return 0
+              fi
+            done <<< "$deployments"
+          }
           base=""
           if [ "$EVENT_NAME" = pull_request ]; then
             base="$PULL_REQUEST_BASE"
-          elif [ "$EVENT_NAME" = push ] && [ -n "${PUSH_BEFORE//0/}" ]; then
-            base="$PUSH_BEFORE"
+          else
+            base="$(last_deployed)"
+            if [ -z "$base" ] && [ "$EVENT_NAME" = push ] && [ -n "${PUSH_BEFORE//0/}" ]; then
+              base="$PUSH_BEFORE"
+            fi
           fi
           if [ -n "$base" ]; then
             python3 -I scripts/check-pages.py --base "$base"
@@ -90,17 +120,17 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Build site
-        run: python3 -I -m mkdocs build --strict
+        run: python3 -I scripts/check-pages.py --build site
 
       - name: Upload Pages artifact
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3
         with:
           path: ./site
 
   deploy:
     needs: [checks, build]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
