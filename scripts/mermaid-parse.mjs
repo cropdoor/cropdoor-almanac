@@ -10,36 +10,22 @@
 // stderr).
 //
 // Usage: node scripts/mermaid-parse.mjs < blocks.json   (after npm ci --ignore-scripts --prefix scripts)
+import { json } from 'node:stream/consumers';
 
-const silent = () => {};
 for (const name of ['log', 'info', 'warn', 'error', 'debug', 'trace', 'dir', 'table']) {
-  console[name] = silent;
+  console[name] = () => {};
 }
 
-const finish = (code) => process.stdout.write('', () => process.exit(code));
-
-const readStdin = async () => {
-  const chunks = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks).toString('utf8');
-};
-
 try {
-  const items = JSON.parse(await readStdin());
-  const { JSDOM, VirtualConsole } = await import('jsdom');
-  const dom = new JSDOM('<!doctype html><html><body></body></html>', {
-    pretendToBeVisual: true,
-    virtualConsole: new VirtualConsole(),
-  });
-  globalThis.window = dom.window;
-  globalThis.document = dom.window.document;
-  for (const name of ['DOMParser', 'Element', 'HTMLElement', 'Node', 'navigator']) {
-    if (!(name in globalThis)) {
-      globalThis[name] = dom.window[name];
-    }
-  }
+  const items = await json(process.stdin);
+  const { JSDOM } = await import('jsdom');
+  const { window } = new JSDOM('<!doctype html><html><body></body></html>');
+  globalThis.window = window;
+  globalThis.document = window.document;
+  globalThis.DOMParser = window.DOMParser;
+  globalThis.Element = window.Element;
+  globalThis.HTMLElement = window.HTMLElement;
+  globalThis.Node = window.Node;
   const mermaid = (await import('mermaid')).default;
   mermaid.initialize({ startOnLoad: false, logLevel: 'fatal' });
 
@@ -54,8 +40,8 @@ try {
       process.stdout.write(`${item.page}:${Number(item.line)}: mermaid does not parse${suffix}\n`);
     }
   }
-  finish(failed ? 1 : 0);
+  process.exitCode = failed ? 1 : 0;
 } catch (error) {
   process.stderr.write(`mermaid-parse: cannot run (${error?.constructor?.name ?? 'Error'})\n`);
-  finish(2);
+  process.exitCode = 2;
 }

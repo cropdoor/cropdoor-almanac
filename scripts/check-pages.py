@@ -9,7 +9,7 @@ Scans docs/**/*.md, README.md and mkdocs.yml for:
     when it is the almanac's own address (mkdocs.yml site_url) or on scripts/page-check-allow.txt;
   - a mermaid block that does not parse (scripts/mermaid-parse.mjs, under Node).
 
-Findings are counted per (rule, page) and compared with scripts/page-check-baseline.txt, whose
+Findings are counted per (page, rule) and compared with scripts/page-check-baseline.txt, whose
 lines read "rule <tab> page <tab> count <tab> removing part". A PR may only lower a count or
 remove a line.
 
@@ -21,8 +21,6 @@ Exit:  0 within the baseline (or every self-check fixture passes);
        1 a finding beyond the baseline (or a self-check fixture fails);
        2 cannot run.
 """
-from __future__ import annotations
-
 import argparse
 import contextlib
 import io
@@ -34,7 +32,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -70,11 +68,7 @@ EMAIL_SHAPE = re.compile(
     r"(?P<domain>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![\w-])")
 EXAMPLE_DOMAINS = ("example.com", "example.org", "example.net")
 IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?!\w|\.\d)")
-HEX_GROUP = r"[0-9A-Fa-f]{1,4}"
-IPV6 = re.compile(
-    rf"(?<![0-9A-Za-z:.])(?:{HEX_GROUP}(?::{HEX_GROUP}){{7}}"
-    rf"|(?:{HEX_GROUP}(?::{HEX_GROUP}){{0,6}})?::(?:{HEX_GROUP}(?::{HEX_GROUP}){{0,6}})?)"
-    r"(?![0-9A-Za-z:])")
+IPV6_CANDIDATE = re.compile(r"(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
 GUID_SHAPE = re.compile(
     r"(?<![0-9A-Za-z])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
     r"(?![0-9A-Za-z])")
@@ -98,11 +92,11 @@ class CannotRun(Exception):
     """A reason to exit 2. Its message is composed here and never quotes page text."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, order=True)
 class Finding:
-    rule: str
     page: str
     line: int
+    rule: str
 
 
 @dataclass(frozen=True)
@@ -119,13 +113,14 @@ class Fence:
     indent: int
     line: int
     info: str
-    body: list[str] = field(default_factory=list)
+    body: list[str]
 
 
 @dataclass
 class Context:
     own_host: str
-    allow: list[tuple[str, str]] = field(default_factory=list)
+    allow: list[tuple[str, str]]
+    used: set[tuple[str, str]]
 
 
 def main(argv: list[str] | None = None, helper: list[str] | None = None) -> int:
@@ -142,7 +137,9 @@ def main(argv: list[str] | None = None, helper: list[str] | None = None) -> int:
         return run(root, helper)
     except CannotRun as reason:
         print(f"cannot run: {reason}")
-        return 2
+    except Exception as ex:
+        print(f"cannot run: unexpected {type(ex).__name__}")
+    return 2
 
 
 def run(root: Path, helper: list[str] | None) -> int:
@@ -151,38 +148,39 @@ def run(root: Path, helper: list[str] | None) -> int:
     baseline = read_baseline(root)
     findings: list[Finding] = []
     blocks: list[MermaidBlock] = []
-    for page, path in pages:
-        page_findings, page_blocks = scan_file(page, path, context)
+    for page, name in pages:
+        page_findings, page_blocks = scan_text(page, read_text(root, name), context)
         findings.extend(page_findings)
         blocks.extend(page_blocks)
     print(f"pages: {len(pages)} scanned")
     findings.extend(parse_mermaid(blocks, helper))
+    for host, prefix in context.allow:
+        if (host, prefix) not in context.used:
+            print(f"allowlist: unused {host}{prefix}")
     return compare(findings, baseline, {page for page, _ in pages})
 
 
-def list_pages(root: Path) -> list[tuple[str, Path]]:
+def list_pages(root: Path) -> list[tuple[str, str]]:
+    """Each page's name (relative to docs/, or to the root outside it) and its path from the root."""
     docs = root / "docs"
     if not docs.is_dir():
         raise CannotRun("no docs/ directory under the root")
-    pages = [(path.relative_to(docs).as_posix(), path) for path in sorted(docs.rglob("*.md"))]
+    pages = [(path.relative_to(docs).as_posix(), path.relative_to(root).as_posix())
+             for path in sorted(docs.rglob("*.md"))]
     if not pages:
         raise CannotRun("no pages under docs/")
-    for name in ("README.md", "mkdocs.yml"):
-        if (root / name).is_file():
-            pages.append((name, root / name))
+    pages.extend((name, name) for name in ("README.md", "mkdocs.yml") if (root / name).is_file())
     return pages
 
 
-def scan_file(page: str, path: Path, context: Context) -> tuple[list[Finding], list[MermaidBlock]]:
-    position = {"line": 0}
+def read_text(root: Path, name: str) -> str:
     try:
-        return scan_text(page, path.read_text(encoding="utf-8"), context, position)
-    except Exception as ex:
-        raise CannotRun(f"{page}:{position['line']}: {type(ex).__name__} while scanning") from None
+        return (root / name).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as ex:
+        raise CannotRun(f"{name}: unreadable ({type(ex).__name__})") from None
 
 
-def scan_text(page: str, text: str, context: Context,
-              position: dict[str, int]) -> tuple[list[Finding], list[MermaidBlock]]:
+def scan_text(page: str, text: str, context: Context) -> tuple[list[Finding], list[MermaidBlock]]:
     """Tracks ``` and ~~~ fences at any indentation; every line, fenced or not, is scanned for values.
 
     A fence closes on the same character, with at least as many marks and no info string. An
@@ -191,22 +189,28 @@ def scan_text(page: str, text: str, context: Context,
     """
     findings: list[Finding] = []
     blocks: list[MermaidBlock] = []
+
+    def finish(fence: Fence) -> None:
+        if fence.info == "mermaid":
+            blocks.append(MermaidBlock(page, fence.line, "\n".join(fence.body)))
+
     fence: Fence | None = None
     for number, line in enumerate(text.splitlines(), 1):
-        position["line"] = number
-        if fence is None:
-            fence = open_fence(line, number)
-            if fence is not None and fence.info not in ("", "mermaid"):
-                findings.append(Finding(LABELLED_FENCE, page, number))
-        elif closes(fence, line):
-            if fence.info == "mermaid":
-                blocks.append(MermaidBlock(page, fence.line, "\n".join(fence.body)))
-            fence = None
-        else:
-            fence.body.append(line[min(fence.indent, len(line) - len(line.lstrip(" \t"))):])
-        findings.extend(scan_values(page, number, line, context))
-    if fence is not None and fence.info == "mermaid":
-        blocks.append(MermaidBlock(page, fence.line, "\n".join(fence.body)))
+        try:
+            if fence is None:
+                fence = open_fence(line, number)
+                if fence is not None and fence.info not in ("", "mermaid"):
+                    findings.append(Finding(page, number, LABELLED_FENCE))
+            elif closes(fence, line):
+                finish(fence)
+                fence = None
+            else:
+                fence.body.append(line[min(fence.indent, len(line) - len(line.lstrip(" \t"))):])
+            findings.extend(scan_values(page, number, line, context))
+        except Exception as ex:
+            raise CannotRun(f"{page}:{number}: {type(ex).__name__} while scanning") from None
+    if fence is not None:
+        finish(fence)
     return findings, blocks
 
 
@@ -215,7 +219,7 @@ def open_fence(line: str, number: int) -> Fence | None:
     if opening is None or (opening["marks"][0] == "`" and "`" in opening["info"]):
         return None
     return Fence(opening["marks"][0], len(opening["marks"]), len(opening["indent"]), number,
-                 opening["info"].strip())
+                 opening["info"].strip(), [])
 
 
 def closes(fence: Fence, line: str) -> bool:
@@ -234,7 +238,7 @@ def scan_values(page: str, number: int, line: str, context: Context) -> list[Fin
         (URL, lambda match: judge_url(match, line, context)),
         (EMAIL_SHAPE, judge_email),
         (IPV4, judge_ip),
-        (IPV6, judge_ip),
+        (IPV6_CANDIDATE, judge_ip),
         (BARE_HOST, lambda match: judge_bare_host(match, line, context)),
         (GUID_SHAPE, lambda match: GUID),
         (PHONE_SHAPE, lambda match: PHONE),
@@ -248,7 +252,7 @@ def scan_values(page: str, number: int, line: str, context: Context) -> list[Fin
             if rule is not None:
                 spans.append(match.span())
                 if rule:
-                    findings.append(Finding(rule, page, number))
+                    findings.append(Finding(page, number, rule))
         for start, end in spans:
             work = work[:start] + "\0" * (end - start) + work[end:]
     return findings
@@ -262,18 +266,15 @@ def judge_url(match: re.Match[str], line: str, context: Context) -> str:
     except ValueError:
         if host.startswith("["):
             return ENVIRONMENT
-    path = URL_PATH.match(line, match.end())
-    return classify_host(host.rstrip("."), path[0] if path else "", context)
+    return classify_host(host.rstrip("."), line, match.end(), context)
 
 
 def judge_email(match: re.Match[str]) -> str:
-    domain = match["domain"].lower()
-    if any(domain == example or domain.endswith("." + example) for example in EXAMPLE_DOMAINS):
-        return ""
-    return EMAIL
+    return "" if within(match["domain"].lower(), EXAMPLE_DOMAINS) else EMAIL
 
 
 def judge_ip(match: re.Match[str]) -> str | None:
+    """Any candidate that ipaddress accepts, except a bare "::"."""
     if match[0] == "::":
         return None
     try:
@@ -292,31 +293,34 @@ def judge_bare_host(match: re.Match[str], line: str, context: Context) -> str | 
     labels = match["host"].lower().split(".")
     if labels[-1] not in BARE_HOST_LABELS or (labels[0] in JAVA_PACKAGE_ROOTS and len(labels) >= 3):
         return None
-    path = URL_PATH.match(line, match.end())
-    return classify_host(".".join(labels), path[0] if path else "", context)
+    return classify_host(".".join(labels), line, match.end(), context)
 
 
-def classify_host(host: str, path: str, context: Context) -> str:
+def classify_host(host: str, line: str, end: int, context: Context) -> str:
     """Loopback, then tunnel, then the almanac's own address, then the allowlist; anything else is
-    an environment host. An allowlist prefix matches only at a / boundary."""
+    an environment host. An allowlist prefix matches the path after the host only at a / boundary."""
     if host == "localhost" or host.endswith((".localhost", ".local")):
         return LOOPBACK
-    if any(host == suffix or host.endswith("." + suffix) for suffix in TUNNEL_SUFFIXES):
+    if within(host, TUNNEL_SUFFIXES):
         return TUNNEL
     if host == context.own_host:
         return ""
+    path_match = URL_PATH.match(line, end)
+    path = path_match[0] if path_match else ""
     for allowed, prefix in context.allow:
         if host == allowed and (not prefix or path == prefix or path.startswith(prefix + "/")):
+            context.used.add((allowed, prefix))
             return ""
     return ENVIRONMENT
 
 
+def within(host: str, domains: tuple[str, ...]) -> bool:
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
 def read_context(root: Path) -> Context:
     """The almanac's own host, from mkdocs.yml's site_url, and the allowlist's entries."""
-    try:
-        site = SITE_URL.search((root / "mkdocs.yml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError) as ex:
-        raise CannotRun(f"mkdocs.yml: unreadable ({type(ex).__name__})") from None
+    site = SITE_URL.search(read_text(root, "mkdocs.yml"))
     own = URL.match(site["url"]) if site else None
     if own is None:
         raise CannotRun("mkdocs.yml: no site_url with a host")
@@ -328,18 +332,18 @@ def read_context(root: Path) -> Context:
             raise CannotRun(f"{ALLOWLIST}:{number}: malformed line "
                             "(host or host/path-prefix <tab> kind <tab> where it is linked)")
         allow.append((host.lower(), "/" + prefix if slash else ""))
-    return Context(own_host=own["host"].lower().rstrip("."), allow=allow)
+    return Context(own_host=own["host"].lower().rstrip("."), allow=allow, used=set())
 
 
 def read_baseline(root: Path) -> dict[tuple[str, str], int]:
-    """Reads "rule <tab> page <tab> count <tab> removing part" lines; '#' starts a comment."""
+    """Reads "rule <tab> page <tab> count <tab> removing part" lines, keyed by (page, rule)."""
     baseline: dict[tuple[str, str], int] = {}
     for number, fields in read_tab_file(root, BASELINE):
         if (len(fields) != 4 or fields[0] not in RULES or not fields[1]
                 or not fields[2].isdigit() or int(fields[2]) < 1 or not fields[3]):
             raise CannotRun(f"{BASELINE}:{number}: malformed line "
                             "(rule <tab> page <tab> count <tab> removing part)")
-        key = (fields[0], fields[1])
+        key = (fields[1], fields[0])
         if key in baseline:
             raise CannotRun(f"{BASELINE}:{number}: repeats a rule and page")
         baseline[key] = int(fields[2])
@@ -347,65 +351,62 @@ def read_baseline(root: Path) -> dict[tuple[str, str], int]:
 
 
 def read_tab_file(root: Path, name: str) -> list[tuple[int, list[str]]]:
-    path = root / name
-    if not path.is_file():
+    """Each line's number and tab-separated fields; '#' starts a comment."""
+    if not (root / name).is_file():
         raise CannotRun(f"{name}: missing")
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError) as ex:
-        raise CannotRun(f"{name}: unreadable ({type(ex).__name__})") from None
     return [(number, [field.strip() for field in line.split("\t")])
-            for number, line in enumerate(lines, 1)
+            for number, line in enumerate(read_text(root, name).splitlines(), 1)
             if line.strip() and not line.lstrip().startswith("#")]
 
 
 def parse_mermaid(blocks: list[MermaidBlock], helper: list[str] | None) -> list[Finding]:
     """Hands every block to the Node helper and relays only lines of its fixed pattern.
 
-    Any other stdout or stderr line, an exit other than 0 or 1, or a line naming a block that was
-    not sent exits 2 without the helper's text: its messages could quote a block. A missing node or
-    node_modules exits 2 too; the parse is never skipped.
+    Any other stdout or stderr line, a byte that is not UTF-8, an exit other than 0 or 1, an exit
+    that does not match the lines, or a line naming a block that was not sent exits 2 without the
+    helper's text: its messages could quote a block. A missing node or node_modules exits 2 too;
+    the parse is never skipped.
     """
     if helper is None:
         node = shutil.which("node")
         if node is None or not (NODE_MODULES / "mermaid").is_dir() or not (NODE_MODULES / "jsdom").is_dir():
-            raise CannotRun("cannot run the mermaid parse: run npm ci --prefix scripts")
+            raise CannotRun("the mermaid parse needs node and scripts/node_modules: "
+                            "run npm ci --ignore-scripts --prefix scripts")
         helper = [node, str(HELPER)]
-    if not blocks:
-        print("mermaid: 0 parsed, 0 failed")
-        return []
-    request = json.dumps([{"page": block.page, "line": block.line, "body": block.body} for block in blocks])
-    try:
-        result = subprocess.run(helper, input=request, capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=600, check=False)
-    except (OSError, subprocess.TimeoutExpired) as ex:
-        raise CannotRun(f"the mermaid helper failed ({type(ex).__name__})") from None
-    lines = result.stdout.splitlines()
-    sent = {(block.page, block.line) for block in blocks}
-    failures = [HELPER_LINE.fullmatch(line) for line in lines]
-    if (result.returncode not in (0, 1) or result.stderr.strip() or not all(failures)
-            or any((failure["page"], int(failure["line"])) not in sent for failure in failures)
-            or (result.returncode == 1) != bool(failures)):
-        raise CannotRun(f"the mermaid helper failed (exit {result.returncode})")
+    failures = []
+    if blocks:
+        request = json.dumps([{"page": block.page, "line": block.line, "body": block.body}
+                              for block in blocks])
+        try:
+            result = subprocess.run(helper, input=request, capture_output=True, encoding="utf-8",
+                                    errors="replace", timeout=600, check=False)
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            raise CannotRun(f"the mermaid helper failed ({type(ex).__name__})") from None
+        failures = [HELPER_LINE.fullmatch(line) for line in result.stdout.splitlines()]
+        sent = {(block.page, block.line) for block in blocks}
+        if (result.returncode not in (0, 1) or result.stderr.strip() or not all(failures)
+                or any((failure["page"], int(failure["line"])) not in sent for failure in failures)
+                or (result.returncode == 1) != bool(failures)):
+            raise CannotRun(f"the mermaid helper failed (exit {result.returncode})")
     print(f"mermaid: {len(blocks) - len(failures)} parsed, {len(failures)} failed")
-    return [Finding(MERMAID, failure["page"], int(failure["line"])) for failure in failures]
+    return [Finding(failure["page"], int(failure["line"]), MERMAID) for failure in failures]
 
 
 def compare(findings: list[Finding], baseline: dict[tuple[str, str], int], present: set[str]) -> int:
-    """Lists every finding of a (rule, page) above its baseline count, then what got better."""
-    counts = Counter((finding.rule, finding.page) for finding in findings)
+    """Lists every finding of a (page, rule) above its baseline count, then what got better."""
+    counts = Counter((finding.page, finding.rule) for finding in findings)
     beyond = {key for key, count in counts.items() if count > baseline.get(key, 0)}
-    for finding in sorted(findings, key=lambda item: (item.page, item.line, item.rule)):
-        if (finding.rule, finding.page) in beyond:
+    for finding in sorted(findings):
+        if (finding.page, finding.rule) in beyond:
             print(f"{finding.page}:{finding.line}: {finding.rule}")
-    for rule, page in sorted(beyond, key=lambda key: (key[1], key[0])):
-        print(f"beyond the baseline: {rule}, {page}: {counts[(rule, page)]} found, "
-              f"baseline {baseline.get((rule, page), 0)}")
-    for (rule, page), allowed in sorted(baseline.items(), key=lambda item: (item[0][1], item[0][0])):
+    for page, rule in sorted(beyond):
+        print(f"beyond the baseline: {rule}, {page}: {counts[(page, rule)]} found, "
+              f"baseline {baseline.get((page, rule), 0)}")
+    for (page, rule), allowed in sorted(baseline.items()):
         if page not in present:
             print(f"fixed: remove: {rule}, {page}: the page is gone; remove the line")
-        elif counts[(rule, page)] < allowed:
-            print(f"fixed: lower: {rule}, {page}: {counts[(rule, page)]} found, baseline {allowed}")
+        elif counts[(page, rule)] < allowed:
+            print(f"fixed: lower: {rule}, {page}: {counts[(page, rule)]} found, baseline {allowed}")
     print(f"baseline: {len(baseline)} line(s)")
     if beyond:
         print(f"{sum(counts[key] for key in beyond)} finding(s) on {len(beyond)} rule and page "
@@ -417,185 +418,175 @@ def compare(findings: list[Finding], baseline: dict[tuple[str, str], int], prese
 
 @dataclass(frozen=True)
 class Fixture:
+    """One self-check case: a page (docs/<name>.md) holding text, the exit and findings it must give,
+    and optional output it must contain, baseline lines and a fake mermaid helper's Python source."""
     name: str
-    what: str
-    pages: dict[str, str]
-    exit_code: int
-    findings: list[tuple[str, str, int]] | None = None
+    title: str
+    text: str
+    exit_code: int = 0
+    findings: tuple[tuple[str, int], ...] = ()
     output: tuple[str, ...] = ()
     baseline: tuple[str, ...] = ()
-    fake_helper: bool = False
+    helper: str = ""
+
+    @property
+    def page(self) -> str:
+        return f"{self.name.lower()}.md"
 
 
 FIXTURE_SITE = "site_url: https://almanac.example.org/\n"
 FIXTURE_ALLOW = "# fixture allowlist\ngit.example.org/acme\tfixture code host\tn5.md\n"
 FIXTURE_BASELINE = "# rule <tab> page <tab> count <tab> removing part\n"
-FAKE_HELPER = (
-    "import sys\n"
-    "sys.stdin.read()\n"
-    "sys.stdout.buffer.write(b'\\xff not utf-8\\n')\n"
-    "sys.stdout.flush()\n"
-    "print('" + MARKER + " leaked block text')\n"
-    "print('" + MARKER + " leaked block text', file=sys.stderr)\n"
-    "sys.exit(1)\n")
-FENCED_PYTHON = "```python\nprint('" + MARKER + "')\n```\n"
+FENCED_PYTHON = f"```python\nprint('{MARKER}')\n```\n"
+MERMAID_BLOCK = f"```mermaid\nflowchart TD\n  A[{MARKER}] --> B\n```\n"
 
 
-def found(rule: str, page: str, line: int = 1) -> list[tuple[str, str, int]]:
-    return [(rule, page, line)]
+def fake_helper(*statements: str) -> str:
+    return "import sys\nsys.stdin.read()\n" + "".join(statement + "\n" for statement in statements)
 
 
 FIXTURES = [
-    Fixture("P1", "a fence labelled with a language",
-            {"p1.md": FENCED_PYTHON}, 1, found(LABELLED_FENCE, "p1.md")),
+    Fixture("P1", "a fence labelled with a language", FENCED_PYTHON, 1, ((LABELLED_FENCE, 1),)),
     Fixture("P2", "a ~~~ fence with a label, indented inside a list",
-            {"p2.md": "- step ZQXMARK\n\n    ~~~yaml\n    key: ZQXMARK\n    ~~~\n"},
-            1, found(LABELLED_FENCE, "p2.md", 3)),
+            f"- step {MARKER}\n\n    ~~~yaml\n    key: {MARKER}\n    ~~~\n", 1, ((LABELLED_FENCE, 3),)),
     Fixture("P3", "an email at a non-example domain",
-            {"p3.md": "Mail ZQXMARK.ops@zqxmark-mail.invalid today.\n"}, 1, found(EMAIL, "p3.md")),
-    Fixture("P4", "an E.164 phone, grouped",
-            {"p4.md": "Call +233 22 222 2222 (ZQXMARK).\n"}, 1, found(PHONE, "p4.md")),
-    Fixture("P5", "a national phone",
-            {"p5.md": "Call 022 222 2222 (ZQXMARK).\n"}, 1, found(PHONE, "p5.md")),
-    Fixture("P6", "a GUID",
-            {"p6.md": "Id 00000000-0000-0000-0000-000000000000 ZQXMARK\n"}, 1, found(GUID, "p6.md")),
-    Fixture("P7", "a bare non-loopback IPv4 address",
-            {"p7.md": "Server 192.0.2.10 ZQXMARK\n"}, 1, found(IP_ADDRESS, "p7.md")),
-    Fixture("P8", "localhost in a URL",
-            {"p8.md": "Open http://localhost:8080/ZQXMARK\n"}, 1, found(LOOPBACK, "p8.md")),
+            f"Mail {MARKER}.ops@zqxmark-mail.invalid today.\n", 1, ((EMAIL, 1),)),
+    Fixture("P4", "an E.164 phone, grouped", f"Call +233 22 222 2222 ({MARKER}).\n", 1, ((PHONE, 1),)),
+    Fixture("P5", "a national phone", f"Call 022 222 2222 ({MARKER}).\n", 1, ((PHONE, 1),)),
+    Fixture("P6", "a GUID", f"Id 00000000-0000-0000-0000-000000000000 {MARKER}\n", 1, ((GUID, 1),)),
+    Fixture("P7", "a bare non-loopback IPv4 address", f"Server 192.0.2.10 {MARKER}\n", 1, ((IP_ADDRESS, 1),)),
+    Fixture("P8", "localhost in a URL", f"Open http://localhost:8080/{MARKER}\n", 1, ((LOOPBACK, 1),)),
     Fixture("P8b", "a bare localhost with a port, no scheme",
-            {"p8b.md": "POST to localhost:8080/ZQXMARK\n"}, 1, found(LOOPBACK, "p8b.md")),
-    Fixture("P9", "a bare loopback IP",
-            {"p9.md": "Bind 127.0.0.1 ZQXMARK\n"}, 1, found(LOOPBACK, "p9.md")),
-    Fixture("P10", "a .local host",
-            {"p10.md": "Use ZQXMARK.local for the stand-in.\n"}, 1, found(LOOPBACK, "p10.md")),
-    Fixture("P11", "a tunnel host",
-            {"p11.md": "Set https://ZQXMARK.ngrok-free.app/hook\n"}, 1, found(TUNNEL, "p11.md")),
+            f"POST to localhost:8080/{MARKER}\n", 1, ((LOOPBACK, 1),)),
+    Fixture("P9", "a bare loopback IP", f"Bind 127.0.0.1 {MARKER}\n", 1, ((LOOPBACK, 1),)),
+    Fixture("P10", "a .local host", f"Use {MARKER}.local for the stand-in.\n", 1, ((LOOPBACK, 1),)),
+    Fixture("P11", "a tunnel host", f"Set https://{MARKER}.ngrok-free.app/hook\n", 1, ((TUNNEL, 1),)),
     Fixture("P12", "a URL host that is neither the almanac's own nor allowlisted",
-            {"p12.md": "See https://ZQXMARK.invalid/page\n"}, 1, found(ENVIRONMENT, "p12.md")),
+            f"See https://{MARKER}.invalid/page\n", 1, ((ENVIRONMENT, 1),)),
     Fixture("P13", "a look-alike organisation on the allowlisted code host (the / boundary)",
-            {"p13.md": "See https://git.example.org/acmeZQXMARK/repo\n"}, 1, found(ENVIRONMENT, "p13.md")),
+            f"See https://git.example.org/acme{MARKER}/repo\n", 1, ((ENVIRONMENT, 1),)),
     Fixture("P14", "a flowchart with an unclosed bracket",
-            {"p14.md": "```mermaid\nflowchart TD\n  A[ZQXMARK --> B\n```\n"}, 1, found(MERMAID, "p14.md")),
+            f"```mermaid\nflowchart TD\n  A[{MARKER} --> B\n```\n", 1, ((MERMAID, 1),)),
     Fixture("P14b", "an unknown diagram type, with the marker in the block",
-            {"p14b.md": "```mermaid\nZQXMARKdiagram\n  A --> B\n```\n"}, 1, found(MERMAID, "p14b.md")),
+            f"```mermaid\n{MARKER}diagram\n  A --> B\n```\n", 1, ((MERMAID, 1),)),
     Fixture("P14c", "a sequence diagram deactivating an inactive participant named by the marker",
-            {"p14c.md": "```mermaid\nsequenceDiagram\n  participant ZQXMARK\n  deactivate ZQXMARK\n```\n"},
-            1, found(MERMAID, "p14c.md")),
+            f"```mermaid\nsequenceDiagram\n  participant {MARKER}\n  deactivate {MARKER}\n```\n",
+            1, ((MERMAID, 1),)),
     Fixture("P15", "a bare cloud-style hostname",
-            {"p15.md": "Store ZQXMARK.cloudapp.invalid holds it.\n"}, 1, found(ENVIRONMENT, "p15.md")),
-    Fixture("P16", "a bare IPv6 address",
-            {"p16.md": "Server 2001:db8::10 ZQXMARK\n"}, 1, found(IP_ADDRESS, "p16.md")),
+            f"Store {MARKER}.cloudapp.invalid holds it.\n", 1, ((ENVIRONMENT, 1),)),
+    Fixture("P16", "a bare IPv6 address", f"Server 2001:db8::10 {MARKER}\n", 1, ((IP_ADDRESS, 1),)),
     Fixture("P17", "a URL whose host is a non-loopback IP (one finding)",
-            {"p17.md": "Open http://198.51.100.7:8080/ZQXMARK\n"}, 1, found(IP_ADDRESS, "p17.md")),
-    Fixture("N1", "a mermaid fence",
-            {"n1.md": "```mermaid\nflowchart TD\n  A[ZQXMARK] --> B\n```\n"}, 0, []),
-    Fixture("N2", "a language-less fence", {"n2.md": "```\npseudocode ZQXMARK\n```\n"}, 0, []),
-    Fixture("N3", "an email at an example domain", {"n3.md": "Mail ZQXMARK@example.com\n"}, 0, []),
-    Fixture("N4", "the almanac's own address, from site_url",
-            {"n4.md": "Home https://almanac.example.org/ZQXMARK/\n"}, 0, []),
-    Fixture("N5", "an allowlisted host under its prefix",
-            {"n5.md": "Code https://git.example.org/acme/ZQXMARK\n"}, 0, []),
-    Fixture("N6", "a CVE identifier", {"n6.md": "Fixed CVE-2026-0322222222 (ZQXMARK).\n"}, 0, []),
-    Fixture("N7", "a card-shaped 16-digit number in four groups",
-            {"n7.md": "Test card 4000 0222 2222 2222 (ZQXMARK).\n"}, 0, []),
-    Fixture("N8", "a property key with .org. inside it",
-            {"n8.md": "Key spring.ZQXMARK.org.enabled\n"}, 0, []),
-    Fixture("N9", "a version number", {"n9.md": "Version 1.6.1 ZQXMARK\n"}, 0, []),
-    Fixture("N10", "a Java package name", {"n10.md": "Package com.cropdoor.backend.app ZQXMARK\n"}, 0, []),
-    Fixture("N11", "log.info", {"n11.md": "Call log.info ZQXMARK\n"}, 0, []),
-    Fixture("N12", "index.md", {"n12.md": "See index.md ZQXMARK\n"}, 0, []),
-    Fixture("N13", "check-pages.py", {"n13.md": "Run check-pages.py ZQXMARK\n"}, 0, []),
-    Fixture("N14", "a permission code", {"n14.md": "Code `PLATFORM::FEE::DELETE` ZQXMARK\n"}, 0, []),
-    Fixture("N15", "a time of day", {"n15.md": "At 09:30 or 12:45:00 ZQXMARK\n"}, 0, []),
-    Fixture("O2", "a count above the baseline fails",
-            {"o2.md": FENCED_PYTHON + "\n" + FENCED_PYTHON}, 1,
-            [(LABELLED_FENCE, "o2.md", 1), (LABELLED_FENCE, "o2.md", 5)],
-            baseline=("labelled fence\to2.md\t1\tW0",)),
-    Fixture("O3", "a count equal to the baseline passes",
-            {"o3.md": FENCED_PYTHON}, 0, [], ("within baseline",),
+            f"Open http://198.51.100.7:8080/{MARKER}\n", 1, ((IP_ADDRESS, 1),)),
+    Fixture("N1", "a mermaid fence", MERMAID_BLOCK),
+    Fixture("N2", "a language-less fence", f"```\npseudocode {MARKER}\n```\n"),
+    Fixture("N3", "an email at an example domain", f"Mail {MARKER}@example.com\n"),
+    Fixture("N4", "the almanac's own address, from site_url", f"Home https://almanac.example.org/{MARKER}/\n"),
+    Fixture("N5", "an allowlisted host under its prefix", f"Code https://git.example.org/acme/{MARKER}\n"),
+    Fixture("N6", "a CVE identifier", f"Fixed CVE-2026-0322222222 ({MARKER}).\n"),
+    Fixture("N7", "a card-shaped 16-digit number in four groups", f"Test card 4000 0222 2222 2222 ({MARKER}).\n"),
+    Fixture("N8", "a property key with .org. inside it", f"Key spring.{MARKER}.org.enabled\n"),
+    Fixture("N9", "a version number", f"Version 1.6.1 {MARKER}\n"),
+    Fixture("N10", "a Java package name", f"Package com.cropdoor.backend.app {MARKER}\n"),
+    Fixture("N11", "log.info", f"Call log.info {MARKER}\n"),
+    Fixture("N12", "index.md", f"See index.md {MARKER}\n"),
+    Fixture("N13", "check-pages.py", f"Run check-pages.py {MARKER}\n"),
+    Fixture("N14", "a permission code", f"Code `PLATFORM::FEE::DELETE` {MARKER}\n"),
+    Fixture("N15", "a time of day", f"At 09:30 or 12:45:00 {MARKER}\n"),
+    Fixture("O2", "a count above the baseline fails", FENCED_PYTHON + "\n" + FENCED_PYTHON, 1,
+            ((LABELLED_FENCE, 1), (LABELLED_FENCE, 5)), baseline=("labelled fence\to2.md\t1\tW0",)),
+    Fixture("O3", "a count equal to the baseline passes", FENCED_PYTHON, output=("within baseline",),
             baseline=("labelled fence\to3.md\t1\tW0",)),
-    Fixture("O4", "a lower count prints fixed: lower",
-            {"o4.md": FENCED_PYTHON}, 0, [], ("fixed: lower",),
+    Fixture("O4", "a lower count prints fixed: lower", FENCED_PYTHON, output=("fixed: lower",),
             baseline=("labelled fence\to4.md\t2\tW0",)),
-    Fixture("O5", "a baseline line for a missing page prints fixed: remove",
-            {"o5.md": "Plain ZQXMARK\n"}, 0, [], ("fixed: remove",),
-            baseline=("labelled fence\tgone.md\t1\tW0",)),
-    Fixture("O6", "a malformed baseline line exits 2",
-            {"o6.md": "Plain ZQXMARK\n"}, 2, None, ("page-check-baseline.txt:2",),
-            baseline=("labelled fence\to6.md\tmany\tW0",)),
+    Fixture("O5", "a baseline line for a missing page prints fixed: remove", f"Plain {MARKER}\n",
+            output=("fixed: remove",), baseline=("labelled fence\tgone.md\t1\tW0",)),
+    Fixture("O6", "a malformed baseline line exits 2", f"Plain {MARKER}\n", 2,
+            output=("page-check-baseline.txt:2",), baseline=("labelled fence\to6.md\tmany\tW0",)),
     Fixture("O7", "a loopback IP inside a URL counts once",
-            {"o7.md": "Open http://127.0.0.1:8000/ZQXMARK\n"}, 1, found(LOOPBACK, "o7.md")),
+            f"Open http://127.0.0.1:8000/{MARKER}\n", 1, ((LOOPBACK, 1),)),
     Fixture("O8", "an email's domain is not counted again as a host",
-            {"o8.md": "Write to <ZQXMARK@ZQXMARK.invalid>.\n"}, 1, found(EMAIL, "o8.md")),
-    Fixture("O9", "a helper line off the fixed pattern exits 2, without relaying it",
-            {"o9.md": "```mermaid\nflowchart TD\n  A[ZQXMARK] --> B\n```\n"}, 2, None,
-            ("the mermaid helper failed (exit 1)",), fake_helper=True),
+            f"Write to <{MARKER}@{MARKER}.invalid>.\n", 1, ((EMAIL, 1),)),
+    Fixture("O9a", "a helper byte that is not UTF-8 exits 2, unrelayed", MERMAID_BLOCK, 2,
+            output=("the mermaid helper failed (exit 0)",),
+            helper=fake_helper(f"sys.stdout.buffer.write(b'\\xff {MARKER}\\n')")),
+    Fixture("O9b", "a helper stdout line off the fixed pattern exits 2, unrelayed", MERMAID_BLOCK, 2,
+            output=("the mermaid helper failed (exit 1)",),
+            helper=fake_helper(f"print('{MARKER} leaked block text')", "sys.exit(1)")),
+    Fixture("O9c", "helper output on stderr exits 2, unrelayed", MERMAID_BLOCK, 2,
+            output=("the mermaid helper failed (exit 0)",),
+            helper=fake_helper(f"print('{MARKER} leaked block text', file=sys.stderr)")),
+    Fixture("O9d", "a helper exit 1 with no failure line exits 2", MERMAID_BLOCK, 2,
+            output=("the mermaid helper failed (exit 1)",), helper=fake_helper("sys.exit(1)")),
+    Fixture("O9e", "a helper exit other than 0 or 1 exits 2", MERMAID_BLOCK, 2,
+            output=("the mermaid helper failed (exit 3)",), helper=fake_helper("sys.exit(3)")),
+    Fixture("O9f", "a helper line naming a block that was not sent exits 2", MERMAID_BLOCK, 2,
+            output=("the mermaid helper failed (exit 1)",),
+            helper=fake_helper("print('other.md:9: mermaid does not parse')", "sys.exit(1)")),
+    Fixture("O10", "an allowlist entry no finding used is named", f"Plain {MARKER}\n",
+            output=("allowlist: unused git.example.org/acme",)),
 ]
 
 
 def run_fixture(fixture: Fixture) -> tuple[int, str]:
+    """Builds the fixture's almanac in a temporary directory and runs main() on it, capturing the output.
+    A fake helper is written beside the almanac, never inside it."""
     with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        (root / "docs").mkdir()
+        root = Path(directory) / "almanac"
+        (root / "docs").mkdir(parents=True)
         (root / "scripts").mkdir()
         (root / "mkdocs.yml").write_text(FIXTURE_SITE, encoding="utf-8")
         (root / ALLOWLIST).write_text(FIXTURE_ALLOW, encoding="utf-8")
         (root / BASELINE).write_text(
             FIXTURE_BASELINE + "".join(line + "\n" for line in fixture.baseline), encoding="utf-8")
-        for page, text in fixture.pages.items():
-            (root / "docs" / page).write_text(text, encoding="utf-8")
+        (root / "docs" / fixture.page).write_text(fixture.text, encoding="utf-8")
         helper = None
-        if fixture.fake_helper:
-            fake = root / "fake-helper.py"
-            fake.write_text(FAKE_HELPER, encoding="utf-8")
+        if fixture.helper:
+            fake = Path(directory) / "fake-helper.py"
+            fake.write_text(fixture.helper, encoding="utf-8")
             helper = [sys.executable, "-I", str(fake)]
         captured = io.StringIO()
         with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
-            try:
-                code = main(["--root", str(root)], helper)
-            except SystemExit as stop:
-                code = stop.code if isinstance(stop.code, int) else 2
+            code = main(["--root", str(root)], helper)
         return code, captured.getvalue()
 
 
-def reported_findings(output: str) -> list[tuple[str, str, int]]:
+def reported_findings(output: str) -> list[tuple[str, int, str]]:
     findings = []
     for line in output.splitlines():
         page, separator, rest = line.partition(":")
         number, separator_two, rule = rest.partition(": ")
         if separator and separator_two and number.isdigit() and rule in RULES:
-            findings.append((rule, page, int(number)))
+            findings.append((page, int(number), rule))
     return sorted(findings)
 
 
 def check_fixture(fixture: Fixture, code: int, output: str) -> list[str]:
+    expected = sorted((fixture.page, line, rule) for rule, line in fixture.findings)
     problems = []
     if code != fixture.exit_code:
         problems.append(f"exit {code}, expected {fixture.exit_code}")
-    if fixture.findings is not None and reported_findings(output) != sorted(fixture.findings):
-        problems.append(f"findings {reported_findings(output)}, expected {sorted(fixture.findings)}")
+    if reported_findings(output) != expected:
+        problems.append(f"findings {reported_findings(output)}, expected {expected}")
     problems.extend(f"no line containing '{text}'" for text in fixture.output if text not in output)
-    if MARKER in output:
-        problems.append("the marker appears in the output")
     return problems
 
 
 def self_check() -> int:
     failures = 0
-    marker_seen = False
+    leaking = []
     for fixture in FIXTURES:
         code, output = run_fixture(fixture)
-        marker_seen = marker_seen or MARKER in output
+        if MARKER in output:
+            leaking.append(fixture.name)
         problems = check_fixture(fixture, code, output)
         if problems:
             failures += 1
-            print(f"FAIL {fixture.name}: {fixture.what}: {'; '.join(problems)}")
+            print(f"FAIL {fixture.name}: {fixture.title}: {'; '.join(problems)}")
         else:
-            print(f"PASS {fixture.name}: {fixture.what}")
-    if marker_seen:
+            print(f"PASS {fixture.name}: {fixture.title}")
+    if leaking:
         failures += 1
-        print("FAIL O1: no marker in any output: the marker appeared")
+        print(f"FAIL O1: no marker in any output: it appeared for {', '.join(leaking)}")
     else:
         print("PASS O1: no marker in any output, for every fixture")
     total = len(FIXTURES) + 1
