@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import ipaddress
 import re
 import sys
 import tempfile
@@ -51,6 +52,30 @@ RULES = (LABELLED_FENCE, EMAIL, PHONE, GUID, IP_ADDRESS, LOOPBACK, TUNNEL, ENVIR
 
 FENCE_OPEN = re.compile(r"^(?P<indent>[ \t]*)(?P<marks>`{3,}|~{3,})(?P<info>.*)$")
 FENCE_CLOSE = re.compile(r"^[ \t]*(?P<marks>`{3,}|~{3,})[ \t]*$")
+
+PLACEHOLDER = r"<[\w.-]*>|\{[\w.-]*\}|\$\{[\w.-]*\}"
+URL = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.-]*://"
+    r"(?:[^\s/?#@<>()\[\]`'\"]*@)?"
+    rf"(?P<host>\[[0-9A-Fa-f:.]+\]|(?:[A-Za-z0-9._~%-]|{PLACEHOLDER})+)"
+    rf"(?::(?:\d+|{PLACEHOLDER}))?")
+URL_PATH = re.compile(r"/[^\s?#<>()\[\]`'\"]*")
+EMAIL_SHAPE = re.compile(
+    r"(?<![\w.%+-])[A-Za-z0-9._%+-]+@"
+    r"(?P<domain>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![\w-])")
+EXAMPLE_DOMAINS = ("example.com", "example.org", "example.net")
+IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?!\w|\.\d)")
+HEX_GROUP = r"[0-9A-Fa-f]{1,4}"
+IPV6 = re.compile(
+    rf"(?<![0-9A-Za-z:.])(?:{HEX_GROUP}(?::{HEX_GROUP}){{7}}"
+    rf"|(?:{HEX_GROUP}(?::{HEX_GROUP}){{0,6}})?::(?:{HEX_GROUP}(?::{HEX_GROUP}){{0,6}})?)"
+    r"(?![0-9A-Za-z:])")
+GUID_SHAPE = re.compile(
+    r"(?<![0-9A-Za-z])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+    r"(?![0-9A-Za-z])")
+PHONE_SHAPE = re.compile(
+    r"(?<![\w+])(?<!\d[ -])\+\d(?:[ -]?\d){9,14}(?![ -]?\d)(?!\w)"
+    r"|(?<![\w.+-])(?<!\d[ -])0[2-5](?:[ -]?\d){8}(?![ -]?\d)(?!\w)")
 
 
 class CannotRun(Exception):
@@ -184,7 +209,68 @@ def closes(fence: Fence, line: str) -> bool:
 
 
 def scan_values(page: str, number: int, line: str, context: Context) -> list[Finding]:
-    return []
+    """Classifies each span of a line once, by the most specific rule; a match consumes its characters.
+
+    The order: a URL's scheme and host (its path stays for the later steps), an email, a bare IPv4
+    address, a bare IPv6 address, then a GUID and a phone on what remains.
+    """
+    steps = (
+        (URL, lambda match: judge_url(match, line, context)),
+        (EMAIL_SHAPE, judge_email),
+        (IPV4, judge_ip),
+        (IPV6, judge_ip),
+        (GUID_SHAPE, lambda match: GUID),
+        (PHONE_SHAPE, lambda match: PHONE),
+    )
+    work = line
+    findings = []
+    for pattern, judge in steps:
+        spans = []
+        for match in pattern.finditer(work):
+            rule = judge(match)
+            if rule is not None:
+                spans.append(match.span())
+                if rule:
+                    findings.append(Finding(rule, page, number))
+        for start, end in spans:
+            work = work[:start] + "\0" * (end - start) + work[end:]
+    return findings
+
+
+def judge_url(match: re.Match[str], line: str, context: Context) -> str:
+    host = match["host"].lower()
+    literal = host[1:-1] if host.startswith("[") else host
+    try:
+        return ip_rule(ipaddress.ip_address(literal))
+    except ValueError:
+        if host.startswith("["):
+            return ENVIRONMENT
+    path = URL_PATH.match(line, match.end())
+    return classify_host(host, path[0] if path else "", context)
+
+
+def judge_email(match: re.Match[str]) -> str:
+    domain = match["domain"].lower()
+    if any(domain == example or domain.endswith("." + example) for example in EXAMPLE_DOMAINS):
+        return ""
+    return EMAIL
+
+
+def judge_ip(match: re.Match[str]) -> str | None:
+    if match[0] == "::":
+        return None
+    try:
+        return ip_rule(ipaddress.ip_address(match[0]))
+    except ValueError:
+        return None
+
+
+def ip_rule(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    return LOOPBACK if address.is_loopback or address.is_unspecified else IP_ADDRESS
+
+
+def classify_host(host: str, path: str, context: Context) -> str:
+    return ""
 
 
 def read_context(root: Path) -> Context:
