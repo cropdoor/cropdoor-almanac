@@ -7,16 +7,54 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
-  build:
+  # The page check and the mermaid parse. Node runs here only, with read access and nothing else.
+  checks:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: scripts/package-lock.json
+
+      - name: Install the mermaid parse
+        run: npm ci --ignore-scripts --prefix scripts
+
+      - name: Page check self-check
+        run: python scripts/check-pages.py --self-check
+
+      - name: Page check
+        run: python scripts/check-pages.py
+
+  build:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,12 +73,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Build site
-        # NOTE: --strict is incompatible with mkdocs-encryptcontent-plugin,
-        # which emits an unconditional "X bits of entropy" warning on every
-        # build. MkDocs has no per-warning filter, so strict mode would
-        # never produce a clean run. Revisit if the plugin adds a quiet
-        # option or if we move to a different gating mechanism.
-        run: mkdocs build
+        run: mkdocs build --strict
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
@@ -49,7 +82,12 @@ jobs:
 
   deploy:
     needs: build
+    # Publishes from main only; a dispatch on any other ref runs the checks and the build, then stops here.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

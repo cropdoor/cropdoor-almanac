@@ -1,0 +1,49 @@
+name: almanac-pr-checks
+
+# The checks deploy.yml runs before it publishes, on every pull request (any base, so a part stacked on
+# another part's branch is checked too). Builds without deploying; uploads nothing.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pr-checks:
+    name: Almanac PR checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: scripts/package-lock.json
+
+      - name: Install the mermaid parse
+        run: npm ci --ignore-scripts --prefix scripts
+
+      - name: Page check self-check
+        run: python scripts/check-pages.py --self-check
+
+      - name: Page check
+        run: python scripts/check-pages.py
+
+      - name: Build site
+        run: mkdocs build --strict
