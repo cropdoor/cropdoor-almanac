@@ -136,7 +136,31 @@ def read_context(root: Path) -> Context:
 
 
 def read_baseline(root: Path) -> dict[tuple[str, str], int]:
-    return {}
+    """Reads "rule <tab> page <tab> count <tab> removing part" lines; '#' starts a comment."""
+    baseline: dict[tuple[str, str], int] = {}
+    for number, fields in read_tab_file(root, BASELINE):
+        if (len(fields) != 4 or fields[0] not in RULES or not fields[1]
+                or not fields[2].isdigit() or int(fields[2]) < 1 or not fields[3]):
+            raise CannotRun(f"{BASELINE}:{number}: malformed line "
+                            "(rule <tab> page <tab> count <tab> removing part)")
+        key = (fields[0], fields[1])
+        if key in baseline:
+            raise CannotRun(f"{BASELINE}:{number}: repeats a rule and page")
+        baseline[key] = int(fields[2])
+    return baseline
+
+
+def read_tab_file(root: Path, name: str) -> list[tuple[int, list[str]]]:
+    path = root / name
+    if not path.is_file():
+        raise CannotRun(f"{name}: missing")
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as ex:
+        raise CannotRun(f"{name}: unreadable ({type(ex).__name__})") from None
+    return [(number, [field.strip() for field in line.split("\t")])
+            for number, line in enumerate(lines, 1)
+            if line.strip() and not line.lstrip().startswith("#")]
 
 
 def parse_mermaid(blocks: list[MermaidBlock], helper: list[str] | None) -> list[Finding]:
@@ -144,6 +168,25 @@ def parse_mermaid(blocks: list[MermaidBlock], helper: list[str] | None) -> list[
 
 
 def compare(findings: list[Finding], baseline: dict[tuple[str, str], int], present: set[str]) -> int:
+    """Lists every finding of a (rule, page) above its baseline count, then what got better."""
+    counts = Counter((finding.rule, finding.page) for finding in findings)
+    beyond = {key for key, count in counts.items() if count > baseline.get(key, 0)}
+    for finding in sorted(findings, key=lambda item: (item.page, item.line, item.rule)):
+        if (finding.rule, finding.page) in beyond:
+            print(f"{finding.page}:{finding.line}: {finding.rule}")
+    for rule, page in sorted(beyond, key=lambda key: (key[1], key[0])):
+        print(f"beyond the baseline: {rule}, {page}: {counts[(rule, page)]} found, "
+              f"baseline {baseline.get((rule, page), 0)}")
+    for (rule, page), allowed in sorted(baseline.items(), key=lambda item: (item[0][1], item[0][0])):
+        if page not in present:
+            print(f"fixed: remove: {rule}, {page}: the page is gone; remove the line")
+        elif counts[(rule, page)] < allowed:
+            print(f"fixed: lower: {rule}, {page}: {counts[(rule, page)]} found, baseline {allowed}")
+    print(f"baseline: {len(baseline)} line(s)")
+    if beyond:
+        print(f"{sum(counts[key] for key in beyond)} finding(s) on {len(beyond)} rule and page "
+              "pair(s) beyond the baseline")
+        return 1
     print("within baseline")
     return 0
 
