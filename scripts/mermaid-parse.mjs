@@ -1,4 +1,4 @@
-// The mermaid parse behind scripts/check-pages.py (W spec section 4.3).
+// The mermaid parse behind scripts/check-pages.py; the rules for pages are on the almanac's contributing page.
 //
 // Reads [{page, line, body}] as JSON on stdin and runs mermaid.parse on each body, under a jsdom
 // window. On a failure it prints exactly "page:line: mermaid does not parse", plus " (block line N)"

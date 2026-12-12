@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""The almanac's page check (W spec section 4.3).
+"""The almanac's page check. The rules for pages are on the almanac's contributing page; this header
+lists exactly what the check finds.
 
 Scans every file git would ship (tracked, or untracked and not ignored, so a page is checked before
 its first commit), classified by the file table below; any file the table does not classify stops
 the run. Markdown files get every rule; other text files get the value and host rules:
   - a fence labelled with anything but mermaid, or a fence never closed;
-  - an email shape outside the reserved example domains;
-  - a phone shape, a GUID, an IP address;
-  - a loopback, tunnel or environment host. The host rule is default-deny: a host passes only
-    when it is the almanac's own address (mkdocs.yml site_url) or on scripts/page-check-allow.txt;
+  - an email shape outside the reserved example domains (example.com, example.org, example.net);
+  - a phone shape: + or 00 then 10 to 15 digits, 233 then 12 digits in all, or a national 0[2-5]
+    number of 10 digits, grouped by spaces, dots, hyphens, brackets or slashes;
+  - a GUID; an IP address; a URL that carries a user or password (credential in URL);
+  - a secret shape: sk_ or pk_ live or test keys, GitHub tokens, cloud access key ids, JWTs and
+    private keys, each with a length floor;
+  - a loopback or private, tunnel or environment host. The host rule is default-deny: a host passes
+    only when it is mkdocs.yml's site_url host, under a reserved example domain, or on
+    scripts/page-check-allow.txt;
   - a mermaid block that does not parse (scripts/mermaid-parse.mjs, under Node).
 
 Findings are counted per (page, rule) and compared with scripts/page-check-baseline.txt, whose
@@ -23,10 +29,14 @@ whatever the baseline says, and new allowlist entries are named, by host, for re
 The almanac is public, and so are its CI logs. This script prints a rule, a page and a line
 number, never the text it matched.
 
+With --build <site dir> it runs mkdocs build --strict instead and prints each warning as its doc file
+and a kind only, never mkdocs' text, which quotes link targets.
+
 Usage: python3 scripts/check-pages.py [--self-check] [--root <almanac root>] [--base <git ref>]
-Exit:  0 within the baseline (or every self-check fixture passes);
+       python3 scripts/check-pages.py --build <site dir>
+Exit:  0 within the baseline (or every self-check fixture passes, or the build is clean);
        1 a finding beyond the baseline, slack in it, a finding on a changed line, a baseline that
-         grew against the base (or a self-check fixture fails);
+         grew against the base (or a self-check fixture fails, or the build fails);
        2 cannot run.
 """
 import argparse

@@ -1,4 +1,5 @@
-# rule <tab> page <tab> count <tab> removing part; a PR may only lower a count or remove a line (W spec §4.3)
+# rule <tab> page <tab> count <tab> removing part. A PR may only lower a count or remove a line; see the almanac's
+# contributing page.
 labelled fence	architecture/persistence.md	1	W7b
 labelled fence	architecture/request-lifecycle.md	1	W7b
 labelled fence	rbac/roles.md	1	W7a
