@@ -7,3 +7,4 @@ mermaid.js.org	public documentation	contributing/index.md
 api.paystack.co	third-party API host named as a configuration default	payments/gateway-and-webhooks.md, payments/data-model-and-configuration.md
 trigger.dev	third-party product in the industry comparison	notifications/how-a-message-gets-out.md
 customer.io	third-party product in the industry comparison	notifications/how-a-message-gets-out.md
+fonts.googleapis.com	web font stylesheet the theme imports	docs/stylesheets/extra.css
