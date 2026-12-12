@@ -10,6 +10,12 @@ edit_uri: edit/main/docs/
 
 docs_dir: docs
 
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
 theme:
   name: material
   custom_dir: overrides
